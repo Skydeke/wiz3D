@@ -63,9 +63,11 @@ $openglDeps    = @()
 # OutputMethods/ and most build cleanly. We ship the ones targeting hardware
 # someone might plausibly own today — modern HMDs / 3D TVs (SBS), passive
 # 3D monitors (Interlaced), DLP-Link projectors (DLP3D / ATIDLP3D / 120Hz),
-# generic and iZ3D shutter glasses (Shutter / S3DShutter / CMOShutter), the
-# StereoMirror for soft-mirror dual-display rigs, anaglyph for the cardboard
-# brigade, debug overlays (S3DMarked), and LeiaSR weave for SR panels.
+# generic / iZ3D / NVIDIA 3D Vision shutter glasses (Shutter / S3DShutter /
+# CMOShutter / Nvidia3DOutput), the StereoMirror for soft-mirror dual-display
+# rigs, anaglyph for the cardboard brigade, debug overlays (S3DMarked), and
+# LeiaSR weave for SR panels. Nvidia3DOutput drives a real 3D Vision emitter
+# via the emitterd UDP daemon (127.0.0.1:7777) — no libusb needed.
 # Source-only (not shipped): AMDHD3DOutput (its own native HD3D path,
 # different code), Avitrid / DualProjection / Lenovo (variant) / Taerim /
 # VR920 / Z800 — all target hardware that's effectively dead. Users who
@@ -77,6 +79,7 @@ $standardOMs = @(
     'CMOShutterOutput.dll',
     'DLP3DOutput.dll',
     'InterlacedOutput.dll',
+    'Nvidia3DOutput.dll',
     'S3D120HzProjectorsOutput.dll',
     'S3DMarkedOutput.dll',
     'S3DOutput.dll',

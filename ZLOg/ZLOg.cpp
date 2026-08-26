@@ -94,7 +94,19 @@ namespace
 				if (hFile != INVALID_HANDLE_VALUE)
 				{
 					DWORD written;
+#ifdef UNICODE
+					// Write UTF-8 so the log is readable as plain text in
+					// any editor (Neovim etc. default to UTF-8; raw
+					// UTF-16LE shows up as garbage). Worst case is 3 bytes
+					// per UTF-16 code unit for BMP characters.
+					char utf8[MAX_MESSAGE_LENGTH * 3 + 1];
+					int len = WideCharToMultiByte(CP_UTF8, 0, buffer,
+						(int)offset, utf8, sizeof(utf8), NULL, NULL);
+					if (len > 0)
+						WriteFile(hFile, utf8, (DWORD)len, &written, NULL);
+#else
 					WriteFile(hFile, buffer, offset * sizeof(TCHAR), &written, NULL);
+#endif
 				}
 				OutputDebugString(buffer);
 			}

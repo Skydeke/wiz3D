@@ -734,6 +734,7 @@ namespace ControlCenter
 								  new OutputDll.Mode[] { new OutputDll.Mode("Voltage120", 0), new OutputDll.Mode("Voltage100", 1) },
 								  OutputParams.Shutter | OutputParams.ScalingRequired);
 				AddOutputAndModes("AMDHD3DOutput", new string[] { "Default" }, OutputParams.Shutter | OutputParams.ScalingRequired);
+				AddOutputAndModes("Nvidia3DOutput", new string[] { "Default", "Swapped eyes" }, OutputParams.Shutter | OutputParams.ScalingRequired);
 				AddOutputAndModes("ATIDLP3DOutput", new string[] { "Checkerboard" }, OutputParams.ScalingRequired);
 				AddOutputAndModes("DLP3DOutput", new string[] { "Checkerboard" }, OutputParams.Protected | OutputParams.ScalingRequired);
 				AddOutputAndModes("ShutterOutput", new string[] { "Simple", "BlueLineCoded", "WhiteLineCoded" }, 
