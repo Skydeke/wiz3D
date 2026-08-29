@@ -28,10 +28,10 @@ Emitter::Emitter()
       m_base(NULL),
       m_cap(0),
       m_mask(0),
+      m_version(0),
+      m_stride(NVSTUSB_SHM_SLOT_SIZE),
       m_wake(INVALID_SOCKET),
-      m_wsInit(false),
-      m_lastDeadlineUs(0),
-      m_hasLastDeadline(false) {
+      m_wsInit(false) {
   InitializeCriticalSection(&m_lock);
   std::memset(&m_wakeAddr, 0, sizeof(m_wakeAddr));
 }
@@ -45,6 +45,19 @@ std::atomic<std::uint32_t>* Emitter::At(std::uintptr_t off) const {
   // The mapped base is page-aligned; all header offsets are 4-byte aligned,
   // so the reinterpret to std::atomic<uint32_t>* is properly aligned.
   return reinterpret_cast<std::atomic<std::uint32_t>*>(m_base + off);
+}
+
+std::uint64_t Emitter::NowClockMonotonicUs() {
+  LARGE_INTEGER freq, counter;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&counter);
+  // Under Wine/Proton QPC reads the host CLOCK_MONOTONIC directly, so this
+  // shares a timebase with the host helper's DRM vblank timestamps -- the
+  // property the helper relies on to pin each eye to its scanout boundary.
+  // Scale via the reported frequency so a host that does not run QPC at
+  // 10 MHz still gets correct microseconds.
+  return static_cast<std::uint64_t>(
+      (counter.QuadPart * 1000000LL) / freq.QuadPart);
 }
 
 void Emitter::Init() {
@@ -65,12 +78,6 @@ void Emitter::Init() {
   // Publish the config the helper reads on its next poll.
   SetRate(120.0f);
   SetAlarmDelayUs(0);
-
-  // Advertise that this build contains the display-clock pacing hooks, so
-  // the helper can verify at runtime that it is talking to a current DLL
-  // (a stale DLL shows up as coalesced swap pairs at every frame rate).
-  At(NVSTUSB_SHM_OFF_FLAGS)
-      ->fetch_or(NVSTUSB_SHM_FLAG_DLL_PACING, std::memory_order_relaxed);
 
   // Wake socket -- a single non-blocking datagram per enqueue.  Sendto never
   // blocks here even if the helper is down (UDP, no receiver = dropped).
@@ -118,18 +125,49 @@ bool Emitter::MapRegion() {
     return false;
   }
 
-  // Fresh or foreign region? (Re)stamp it, otherwise keep whatever the helper
-  // already wrote (including any in-flight ring state).
-  if (At(NVSTUSB_SHM_OFF_MAGIC)->load(std::memory_order_relaxed) != NVSTUSB_SHM_MAGIC) {
+  // Fresh or foreign region?  This DLL STAMPS -- every slot carries a real
+  // CLOCK_MONOTONIC submit time -- so it always negotiates to version 2 (16-byte
+  // slots) and advertises NVSTUSB_SHM_FLAG_SLOT_TIME_US.  That flag is exactly
+  // the gate shm.rs's `stamped()` uses, so advertising it is what moves the host
+  // helper out of the phase-blind FIFO fallback (which loses eye separation) and
+  // into the phase-pinned stamped scheduler.
+  std::uint32_t magic = At(NVSTUSB_SHM_OFF_MAGIC)->load(std::memory_order_relaxed);
+  std::uint32_t version = At(NVSTUSB_SHM_OFF_VERSION)->load(std::memory_order_relaxed);
+  if (magic != NVSTUSB_SHM_MAGIC) {
+    // Brand-new backing file: lay down a stamped (version-2) region directly.
     At(NVSTUSB_SHM_OFF_MAGIC)->store(NVSTUSB_SHM_MAGIC, std::memory_order_relaxed);
-    At(NVSTUSB_SHM_OFF_VERSION)->store(NVSTUSB_SHM_VERSION, std::memory_order_relaxed);
+    At(NVSTUSB_SHM_OFF_VERSION)->store(NVSTUSB_SHM_VERSION_STAMPED,
+                                       std::memory_order_relaxed);
     At(NVSTUSB_SHM_OFF_CAP)->store(NVSTUSB_SHM_RING_CAP, std::memory_order_relaxed);
     At(NVSTUSB_SHM_OFF_HEAD)->store(0, std::memory_order_release);
     At(NVSTUSB_SHM_OFF_TAIL)->store(0, std::memory_order_release);
+  } else if (version == NVSTUSB_SHM_VERSION) {
+    // A legacy (version-1) region from an older DLL or a prior helper run that
+    // created it before we stamped: bump to version 2 and RESET the ring so no
+    // legacy 8-byte slot is ever misread as a stamped 16-byte one (the contract
+    // in shm.h).  Only on the 1->2 edge -- never on a re-Init over a region we
+    // already stamped, which would clobber in-flight swaps.
+    At(NVSTUSB_SHM_OFF_VERSION)->store(NVSTUSB_SHM_VERSION_STAMPED,
+                                       std::memory_order_relaxed);
+    At(NVSTUSB_SHM_OFF_HEAD)->store(0, std::memory_order_release);
+    At(NVSTUSB_SHM_OFF_TAIL)->store(0, std::memory_order_release);
   }
+  // Advertise that every version-2 slot this producer writes carries a real t_us.
+  At(NVSTUSB_SHM_OFF_FLAGS)
+      ->fetch_or(NVSTUSB_SHM_FLAG_SLOT_TIME_US, std::memory_order_relaxed);
 
   m_cap = At(NVSTUSB_SHM_OFF_CAP)->load(std::memory_order_relaxed);
   m_mask = (m_cap == 0) ? 0 : (m_cap - 1);
+  // Negotiate the slot layout from the header: the stride the consumer
+  // (nvstusb-host's `drain`) uses is keyed on the SAME gate as shm.rs's
+  // `stamped()`, so mirror it here or every eye lands at the wrong offset.
+  m_version = At(NVSTUSB_SHM_OFF_VERSION)->load(std::memory_order_relaxed);
+  std::uint32_t flags = At(NVSTUSB_SHM_OFF_FLAGS)->load(std::memory_order_relaxed);
+  m_stride =
+      (m_version == NVSTUSB_SHM_VERSION_STAMPED &&
+       (flags & NVSTUSB_SHM_FLAG_SLOT_TIME_US) != 0)
+          ? NVSTUSB_SHM_SLOT_SIZE_STAMPED
+          : NVSTUSB_SHM_SLOT_SIZE;
   return m_cap != 0;
 }
 
@@ -149,115 +187,33 @@ bool Emitter::EnqueueSwap(bool bRight) {
 
   std::uint32_t idx = head & m_mask;
   std::uint32_t seq = head + 1;
-  NVSTUSB_RING_SLOT* slot =
-      reinterpret_cast<NVSTUSB_RING_SLOT*>(m_base + NVSTUSB_SHM_HDR_SIZE) + idx;
+  // Byte address of this slot at the negotiated stride.  Advancing by the
+  // header's stride (never blindly by sizeof(NVSTUSB_RING_SLOT)) is what keeps
+  // the `eye` byte where the helper's strided `drain` reads it on this wire
+  // version.  The mapping base is page-aligned and HDR_SIZE is a multiple of 8,
+  // so every slot start is 8-aligned (odd 8-byte legacy slots sit 8 bytes off),
+  // which is fine for the byte stores below.
+  LPBYTE slot = m_base + NVSTUSB_SHM_HDR_SIZE + idx * m_stride;
   // Plain stores; the Release store of HEAD publishes them to the helper's
   // Acquire load, exactly as in nvstusb-host/src/shm.rs.
-  slot->seq = seq;
-  slot->eye = bRight ? NVSTUSB_SHM_EYE_RIGHT : NVSTUSB_SHM_EYE_LEFT;
-  slot->pad[0] = slot->pad[1] = slot->pad[2] = 0;
+  if (m_stride == NVSTUSB_SHM_SLOT_SIZE_STAMPED) {
+    NVSTUSB_RING_SLOT* s = reinterpret_cast<NVSTUSB_RING_SLOT*>(slot);
+    s->seq = seq;
+    s->eye = bRight ? NVSTUSB_SHM_EYE_RIGHT : NVSTUSB_SHM_EYE_LEFT;
+    s->flags = 0;
+    s->pad[0] = s->pad[1] = 0;
+    s->t_us = NowClockMonotonicUs();
+  } else {
+    // Legacy 8-byte slot: {seq(4), eye(1), pad(3)}.
+    *reinterpret_cast<std::uint32_t*>(slot) = seq;
+    slot[4] = bRight ? NVSTUSB_SHM_EYE_RIGHT : NVSTUSB_SHM_EYE_LEFT;
+    slot[5] = slot[6] = slot[7] = 0;
+  }
   At(NVSTUSB_SHM_OFF_HEAD)->store(seq, std::memory_order_release);
   LeaveCriticalSection(&m_lock);
 
   Wake();
   return true;
-}
-
-std::uint64_t Emitter::QueryMonotonicUs() {
-  LARGE_INTEGER f, t;
-  QueryPerformanceFrequency(&f);
-  QueryPerformanceCounter(&t);
-  return static_cast<std::uint64_t>((t.QuadPart * 1000000LL) / f.QuadPart);
-}
-
-bool Emitter::ReadDisplayClock(std::uint64_t* vblank_us,
-                               std::uint32_t* period_us) const {
-  if (!m_base) { return false; }
-  // Tearing-safe read: the helper updates lo/hi/period with relaxed stores,
-  // so re-read hi until it is stable across the sample.
-  for (int tries = 0; tries < 4; ++tries) {
-    std::uint32_t hi1 = At(NVSTUSB_SHM_OFF_VBLANK_HI)->load(std::memory_order_relaxed);
-    std::uint32_t lo = At(NVSTUSB_SHM_OFF_VBLANK_LO)->load(std::memory_order_relaxed);
-    std::uint32_t per = At(NVSTUSB_SHM_OFF_PERIOD_US)->load(std::memory_order_relaxed);
-    std::uint32_t hi2 = At(NVSTUSB_SHM_OFF_VBLANK_HI)->load(std::memory_order_relaxed);
-    if (hi1 == hi2 && per != 0) {
-      *vblank_us = (static_cast<std::uint64_t>(hi1) << 32) | lo;
-      *period_us = per;
-      return true;
-    }
-  }
-  return false;
-}
-
-std::uint64_t Emitter::PaceToNextBoundary(std::uint64_t submit_lead_us) {
-  std::uint64_t vb = 0;
-  std::uint32_t per = 0;
-  if (!ReadDisplayClock(&vb, &per)) {
-    // No anchor (helper not running / DRM anchor not up yet): pacing is a
-    // no-op and presents behave exactly as before this feature existed.
-    m_hasLastDeadline = false;
-    return 0;
-  }
-
-  const std::uint64_t now = QueryMonotonicUs();
-  std::uint64_t deadline;
-
-  // Wine backs QueryPerformanceCounter with CLOCK_MONOTONIC, the same clock
-  // the helper's timestamps use, so the domains are directly comparable.
-  // Guard anyway against a stale or future-dated sample (helper wedged,
-  // exotic epoch difference): then keep pacing purely locally by stepping
-  // the previous deadline one period forward.  That still guarantees the
-  // exact one-period-apart cadence -- consecutive calls can never coalesce
-  // into the same refresh slot -- even while the absolute grid phase is
-  // unknown; the next usable sample re-anchors us to the real boundaries.
-  const std::int64_t elapsed =
-      static_cast<std::int64_t>(now) - static_cast<std::int64_t>(vb);
-  if (elapsed > -static_cast<std::int64_t>(per) &&
-      elapsed < 4 * static_cast<std::int64_t>(per)) {
-    // Fresh sample: first boundary at least submit_lead_us ahead.  (vb
-    // itself already happened; j counts boundaries after it.)
-    const std::uint64_t j =
-        (static_cast<std::uint64_t>(elapsed) + submit_lead_us) / per + 1;
-    deadline = vb + j * per - submit_lead_us;
-    m_hasLastDeadline = true;
-  } else if (m_hasLastDeadline &&
-             static_cast<std::int64_t>(m_lastDeadlineUs) >
-                 static_cast<std::int64_t>(now) - static_cast<std::int64_t>(per)) {
-    // Unusable sample but our own cadence is alive (the previous deadline is
-    // still pending, or fired less than one period ago -- the usual shape of
-    // two eye-presents back to back).  Step it one full period forward so
-    // consecutive presents stay exactly per apart.
-    deadline = m_lastDeadlineUs + per;
-  } else {
-    // First call without any usable history, or we genuinely fell behind
-    // after a stall (the stall itself provided the separation): pace from
-    // now so the NEXT call is still spaced one full period out.
-    deadline = now + submit_lead_us;
-  }
-  m_lastDeadlineUs = deadline;
-
-  // Hybrid sleep until `deadline`: coarse Sleep(2) while far out, fine ~1 ms
-  // select() naps, spin only over the last millisecond.  (select() keeps this
-  // free of a winmm/timeBeginPeriod dependency; ws2_32 is already linked.)
-  for (;;) {
-    const std::int64_t remaining = static_cast<std::int64_t>(deadline) -
-                                   static_cast<std::int64_t>(QueryMonotonicUs());
-    if (remaining <= 0) {
-      break;
-    }
-    if (remaining > 6000) {
-      Sleep(2);
-    } else if (remaining > 1500) {
-      fd_set nul;
-      FD_ZERO(&nul);
-      timeval tv = {0, 900};  // 900 us
-      select(0, NULL, NULL, &nul, &tv);
-    } else {
-      SwitchToThread();
-    }
-  }
-
-  return deadline;
 }
 
 void Emitter::SetRate(float hz) {
@@ -274,6 +230,34 @@ void Emitter::SetAlarmDelayUs(std::uint32_t us) {
     return;
   }
   At(NVSTUSB_SHM_OFF_ALARM_DELAY)->store(us, std::memory_order_relaxed);
+}
+
+void Emitter::SetConnectorName(const char* name) {
+  if (!m_base) {
+    return;
+  }
+  // The header's spare 12-byte field (offsets 52..=63).  Write the (possibly
+  // truncated) null-terminated ASCII name with a release fence-on-read + plain
+  // byte stores, exactly the mirror of shm.rs's set_connector_name/reader.  A
+  // cleartext "" disables the signal.
+  char* dst = reinterpret_cast<char*>(m_base + NVSTUSB_SHM_OFF_CONNECTOR);
+  if (!name) {
+    name = "";
+  }
+  std::size_t i = 0;
+  std::size_t n = 0;
+  while (name[n] != '\0') {
+    ++n;  // source length
+  }
+  const std::size_t max_len = NVSTUSB_SHM_CONNECTOR_LEN - 1;
+  std::size_t write = n < max_len ? n : max_len;
+  for (i = 0; i < write; ++i) {
+    dst[i] = name[i];  // plain stores
+  }
+  for (; i < NVSTUSB_SHM_CONNECTOR_LEN; ++i) {
+    dst[i] = '\0';  // null-terminate + zero any stale trailing bytes
+  }
+  std::atomic_thread_fence(std::memory_order_release);
 }
 
 bool Emitter::IsReady() const {

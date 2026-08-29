@@ -202,6 +202,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="NvstusbEmitter.cpp" />
+    <ClCompile Include="NvstusbMonitor.cpp" />
     <ClCompile Include="Output_dx10.cpp" />
     <ClCompile Include="Output_dx9.cpp" />
     <ClCompile Include="stdafx.cpp">
@@ -215,6 +216,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="NvstusbEmitter.h" />
+    <ClInclude Include="NvstusbMonitor.h" />
     <ClInclude Include="Output_dx10.h" />
     <ClInclude Include="Output_dx9.h" />
     <ClInclude Include="resource.h" />

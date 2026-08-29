@@ -2,6 +2,7 @@
 
 #include "OutputMethod_dx10.h"
 #include "NvstusbEmitter.h"
+#include "NvstusbMonitor.h"
 
 namespace DX10Output
 {
@@ -19,5 +20,6 @@ namespace DX10Output
 	private:
 		bool								m_bSwapEyes;
 		Nvstusb::Emitter					m_emitter;
+		Nvstusb::MonitorPublish				m_monitor;
 	};
 }

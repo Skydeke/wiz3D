@@ -55,6 +55,9 @@ void Nvidia3DOutput::Output( bool bLeft_, D3DSwapChain* pSwapChain_, RECT* pDest
 	bool bUseLeft						= m_bSwapEyes ? !bLeft_ : bLeft_;
 	// Open the shutter for the surface actually being presented.
 	m_emitter.EnqueueSwap( !bUseLeft );
+	// Publish the target monitor's EDID base so the Linux host re-anchors the
+	// vblank clock when the window moves across heads (no-op while it stays).
+	m_monitor.Refresh( pDestRect_, &m_emitter );
 	D3D10DDI_HRESOURCE hOutput			= bUseLeft ? pRes->GetMethodResourceLeft() : pRes->GetMethodResourceRight();
 	GET_ORIG.pfnResourceCopyRegion( hDevice, hPrimary, 0, 0, 0, 0, hOutput, 0, NULL );
 }

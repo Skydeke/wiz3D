@@ -59,11 +59,7 @@ OUTPUT_API BOOL CALLBACK EnumOutputModes(DWORD num, char *name, DWORD size) {
 }
 
 Nvidia3DOutput::Nvidia3DOutput(DWORD mode, DWORD spanMode)
-    : OutputMethod(mode, spanMode), m_bSwapEyes(false), m_lastPairQpc(),
-      m_qpf(0) {
-  LARGE_INTEGER f;
-  QueryPerformanceFrequency(&f);
-  m_qpf = f.QuadPart;
+    : OutputMethod(mode, spanMode), m_bSwapEyes(false) {
   m_OutputMode &= 1;
   m_bSwapEyes = (m_OutputMode == 1);
   /*
@@ -106,106 +102,19 @@ int Nvidia3DOutput::GetPreferredRefreshRate() const { return 120; }
  * Forcing INTERVAL_ONE makes each Present block to the next vblank -- the
  * same mechanism the standalone nvstereo3d demo uses ("forcing vsync",
  * 120.00 Hz locked, ~150 us jitter through the compositor) -- so the two eyes
- * of a pair occupy consecutive slots deterministically.  Combined with the
- * eye-repeat loop in CBaseSwapChain::PresentData (SHUTTER_MODE_SIMPLE), every
- * refresh slot carries alternating eye content even when the engine renders
- * slower than half the refresh rate, which is exactly the fill-in work the
- * NVIDIA 3D Vision driver used to do in-kernel.
+ * of a pair occupy consecutive slots deterministically.
  */
 void Nvidia3DOutput::ModifyPresentParameters(IDirect3D9* /*pd3d*/, UINT /*nAdapter*/,
                                              D3DPRESENT_PARAMETERS* pPresentationParameters) {
   // Diagnostic kill-switch (set WIZ3D_NO_VSYNC_FORCE=1 in the environment):
   // leave the game's own present interval alone.  Isolates forced-vsync
-  // interactions (DONOTWAIT polling, FIFO depth) under Wine/DXVK from the
-  // rest of the pacing machinery.
+  // interactions (DONOTWAIT polling, FIFO depth) under Wine/DXVK.
   static const int s_disableVsyncForce = getenv("WIZ3D_NO_VSYNC_FORCE") ? 1 : 0;
   if (s_disableVsyncForce)
     return;
   if (pPresentationParameters->PresentationInterval != D3DPRESENT_INTERVAL_ONE) {
     pPresentationParameters->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
   }
-}
-
-/*
- * SHUTTER_MODE_SIMPLE calls this immediately before each eye's Output +
- * Present.  Sleeping here until ~3 ms before consecutive display boundaries
- * makes the two presents of every stereo pair land one refresh slot apart:
- *
- *   ... [L submitted before B_k -> latched at B_k] [R before B_{k+1}] ...
- *
- * That is exactly the L,R,L,R screen cadence the host helper's strict
- * alternator fires the shutter at.  Without this, whether both eyes land on
- * distinct boundaries depends entirely on SyncInterval/compositor behavior;
- * at game rates below half the refresh (or with presents that never block)
- * the mapping drifts through every phase and both eyes see both images.
- *
- * The lead also keeps submission ahead of the helper's packet fire for that
- * slot (T-3.3 ms) and of the compositor's latch.  No-op while the helper has
- * no anchor yet (returns 0 immediately).
- */
-void Nvidia3DOutput::BeforePresent(bool /*bLeft*/) {
-  // Diagnostic kill-switch (set WIZ3D_NO_PACING=1 in the environment):
-  // skip the sleep-to-boundary pacing, keep everything else.
-  static const int s_disablePacing = getenv("WIZ3D_NO_PACING") ? 1 : 0;
-  if (s_disablePacing)
-    return;
-  static const std::uint64_t kSubmitLeadUs = 3000;
-  m_emitter.PaceToNextBoundary(kSubmitLeadUs);
-}
-
-/*
- * SHUTTER_MODE_SIMPLE asks once per game frame how often the finished L/R
- * pair must be repeated to fill every refresh slot until the next frame is
- * ready (see the eye-repeat loop in CBaseSwapChain::PresentData).  The count
- * comes from the measured gap between frames divided by the display period:
- * QueryPerformanceFrequency locally, and the period the host helper publishes
- * with its display clock (falling back to 8333 us = 120 Hz), so it works even
- * when the D3D presenter has no refresh-rate information of its own.
- * Rounding ((slots+1)/2) maps content rates to whole pairs:
- *
- *   ~60 fps -> 2 slots -> 1 pair      ~30 fps -> 4 slots -> 2 pairs
- *   ~20 fps -> 6 slots -> 3 pairs     ...  capped at 6 pairs
- *
- * A gap beyond kStallGapUs is NOT a low framerate but a discontinuity
- * (level-transition stall, bink video, window occlusion).  Repeating the
- * stale pair at max count right when the engine resumes is precisely what
- * wedged Batman AA's render-thread handoff; after such a gap we resync the
- * baseline and present exactly one pair.
- */
-#define NVIDIA3D_MAX_EYE_REPEATS 6
-// 250 ms of steady 120 Hz content would be 30 slots = 15 pairs; anything
-// this large cannot be a legitimate measured frame gap.
-#define NVIDIA3D_STALL_GAP_US 250000
-
-int Nvidia3DOutput::DesiredEyeRepeats() {
-  LARGE_INTEGER now;
-  QueryPerformanceCounter(&now);
-  int repeats = 1;
-  if (m_lastPairQpc.QuadPart != 0 && m_qpf > 0) {
-    std::uint64_t vblank_us = 0;
-    std::uint32_t period_us = 0;
-    if (!m_emitter.ReadDisplayClock(&vblank_us, &period_us) || period_us == 0) {
-      period_us = 8333;  // assume the 3D Vision standard 120 Hz
-    }
-    const double gap_us =
-        static_cast<double>(now.QuadPart - m_lastPairQpc.QuadPart) * 1e6 /
-        static_cast<double>(m_qpf);
-    if (gap_us > static_cast<double>(NVIDIA3D_STALL_GAP_US)) {
-      // Discontinuity, not framerate: resync and drop exactly one pair.
-      OutputDebugStringA("[Nvidia3DOutput] present-gap discontinuity, "
-                         "resyncing eye-repeat baseline\n");
-      m_lastPairQpc = now;
-      return 1;
-    }
-    const double slots = gap_us / static_cast<double>(period_us);
-    repeats = static_cast<int>((slots + 1.0) / 2.0);
-    if (repeats < 1)
-      repeats = 1;
-    if (repeats > NVIDIA3D_MAX_EYE_REPEATS)
-      repeats = NVIDIA3D_MAX_EYE_REPEATS;
-  }
-  m_lastPairQpc = now;
-  return repeats;
 }
 
 HRESULT Nvidia3DOutput::Output(bool bLeft, CBaseSwapChain *pSwapChain,
@@ -249,6 +158,11 @@ HRESULT Nvidia3DOutput::Output(bool bLeft, CBaseSwapChain *pSwapChain,
    * means the next present re-syncs one frame late.
    */
   m_emitter.EnqueueSwap(eye);
+
+  // Publish the target monitor's EDID base to the shared header (no-op while
+  // the window stays on one head) so the host re-anchors the vblank clock to
+  // the right DRM connector when the window moves across monitors.
+  m_monitor.Refresh(pDestRect, &m_emitter);
 
   /*
    * For frame sequential output, the surrounding output /

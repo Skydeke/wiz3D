@@ -36,37 +36,29 @@ class Emitter {
   // if the region is unavailable or the ring is full.
   bool EnqueueSwap(bool bRight);
 
-  // Reads the display clock the host helper publishes into the header
-  // (CLOCK_MONOTONIC us of the most recent kernel-confirmed vblank plus the
-  // measured period).  Returns false while the helper has no anchor yet.
-  bool ReadDisplayClock(std::uint64_t* vblank_us, std::uint32_t* period_us) const;
-
-  // Sleeps until shortly before the next display boundary (at least
-  // `submit_lead_us` away) and returns the wake deadline it used, in us.
-  // Consecutive calls are always spaced one period apart -- anchored to the
-  // host's CLOCK_MONOTONIC vblank grid while its samples look sane, and by
-  // pure local cadence otherwise -- so two eye-presents can never coalesce
-  // into the same refresh slot.  Returns 0 = unpaced (no anchor yet: caller
-  // proceeds immediately).  Calling this before EVERY eye-Present spaces the
-  // two presents of a stereo pair onto consecutive boundaries, so the screen
-  // shows one eye per refresh slot even when the underlying Present would not
-  // block (SyncInterval=0) -- the prerequisite for the helper's strict
-  // alternator to match content.
-  std::uint64_t PaceToNextBoundary(std::uint64_t submit_lead_us);
-
   // Config the helper picks up on its next poll.  Rate is Hz (default 120),
   // alarm_delay_us 0 = leave the helper/firmware default.
   void SetRate(float hz);
   void SetAlarmDelayUs(std::uint32_t us);
+
+  // Publishes the target DRM connector the game window is on (e.g. "DP-2") or,
+  // when the DLL can only identify the monitor by its EDID, the VENDOR_PRODUCT
+  // base (e.g. "SAM_707A").  The helper re-anchors its vblank clock and reloads
+  // the nvtimings profile when this changes, so moving the window across heads
+  // re-aligns the shutter.  Empty string disables the signal.
+  void SetConnectorName(const char* name);
 
   // Whether the helper reports the emitter ready (diagnostics).
   bool IsReady() const;
 
   void Shutdown();
 
-  // QueryPerformanceCounter converted to microseconds (our local timing
-  // domain; see PaceToNextBoundary for how it relates to the host's).
-  static std::uint64_t QueryMonotonicUs();
+  // Host CLOCK_MONOTONIC microseconds.  Under Wine/Proton QueryPerformanceCounter
+  // reads the host clock directly, so this shares a timebase with the host
+  // helper's DRM vblank timestamps -- the property that lets the helper pin each
+  // eye to the exact scanout boundary.  Computed via the reported frequency, not
+  // a hardcoded divisor (Wine's QPC is 10 MHz today; that is not guaranteed).
+  static std::uint64_t NowClockMonotonicUs();
 
  private:
   std::atomic<std::uint32_t>* At(std::uintptr_t off) const;
@@ -79,20 +71,13 @@ class Emitter {
   CRITICAL_SECTION m_lock;   // guards the producer side (multi-thread-safe enqueue)
   std::uint32_t m_cap;       // ring capacity (power of two)
   std::uint32_t m_mask;
+  std::uint32_t m_version;   // negotiated wire version (1 = legacy, 2 = stamped)
+  std::uint32_t m_stride;    // slot stride currently in use (8 or 16 bytes)
 
   // Wake datagram socket.
   SOCKET m_wake;
   sockaddr_in m_wakeAddr;
   bool m_wsInit;
-
-  // Pacing state (used only from the game's present thread): the last wake
-  // deadline handed out by PaceToNextBoundary, kept so the function can
-  // preserve an exact one-period-apart cadence by itself whenever the
-  // helper's display-clock sample is unusable (epoch mismatch, wedged
-  // helper, ...).  Phase may drift until the next usable sample, but
-  // coalescing becomes impossible.
-  std::uint64_t m_lastDeadlineUs;
-  bool m_hasLastDeadline;
 };
 
 }  // namespace Nvstusb
