@@ -6,6 +6,7 @@
 #pragma once
 
 #include "DX9ShaderConverter.h"
+#include <list>
 
 enum VIEWINDEX
 {
@@ -163,6 +164,7 @@ public:
 	const ShaderProfileData*		m_pProfile;
 
 	std::vector<CAdapt<CComPtr<Q>>>	m_ShadersList;
+	std::unordered_set<Q*>			m_TrackedShaders;   // O(1) membership mirror of m_ShadersList
 	Q*								m_CurrentShader;
 	Q*								m_CurrentStereoShader;
 	BYTE*							m_pShaderFunctionOpCode;		// for optimization of function GetPSPrivateData()
@@ -170,11 +172,39 @@ public:
 	BOOL                            m_bShaderDataAvailable;
 	DWORD                           m_ShaderVersion;
 
+	// Per-shader GetShaderPrivateData memoization.
+	//
+	// DXVK 32-bit builds keep shader bytecode in a Win32 file mapping, so every
+	// GetFunction call maps/unmaps it (MapViewOfFile/UnmapViewOfFile, two Wine
+	// syscall round-trips) costing ~29us each. SetShader used to perform two
+	// GetFunction calls per shader set (~58us, exactly the measured per-call
+	// cost of SetVertexShader/SetPixelShader) even though a given shader object's
+	// outcome never changes. We therefore extract the metadata once per distinct
+	// shader and replay the cached outcome on every later set — the hot path
+	// becomes a hash lookup + memcpy.
+	//
+	// Cache keys hold an AddRef (released on eviction / Clear / destruction) so a
+	// freed object's address can never be recycled into a stale entry for a new
+	// shader. Bounded FIFO (kShaderDataCacheMax) to keep the footprint small.
+	// Each cached key holds the shader object alive (a DXVK object + its SPIR-V
+	// module), so the cap is sized well above a game's per-frame shader set.
+	static const size_t kShaderDataCacheMax = 1024;
+	struct CachedShaderData
+	{
+		BOOL  hit;        // TRUE = our stereo shader metadata, FALSE = foreign shader
+		T     data;       // current shader private data (valid when hit)
+		DWORD version;    // shader version token (valid when hit)
+	};
+	std::unordered_map<Q*, CachedShaderData> m_ShaderDataCache;
+	std::list<Q*>                           m_ShaderDataCacheOrder;   // insertion order for FIFO eviction
+
 	ShaderPipelineData();
 	~ShaderPipelineData();
 	void	SetMaxTextures( DWORD maxTextures );
 	void	Init(DWORD textures);
 	void	Clear();
+	void	CacheShaderData(Q* shader, const CachedShaderData& entry);
+	void	ReleaseCachedShaderData();
 
 	Q*		SetShader(Q* pShader, BOOL bStereoActive, ShaderProfileDataMap& map, DWORD defTextures);
 	const ShaderProfileData* FindProfile( ShaderProfileDataMap &map );

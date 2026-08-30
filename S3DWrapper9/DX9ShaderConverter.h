@@ -12,6 +12,7 @@
 #include <d3dx9.h>
 #include "boost/unordered_map.hpp"
 #include <unordered_map>
+#include <unordered_set>
 #include "ShaderAnalyzer.h"
 #include "ProxyDevice9.h"
 

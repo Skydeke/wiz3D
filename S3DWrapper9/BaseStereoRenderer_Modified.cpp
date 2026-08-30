@@ -47,7 +47,10 @@ STDMETHODIMP CBaseStereoRenderer::CreateVertexShader(CONST DWORD * pFunction, ID
 		DUMP_CMD_ALL(CreateVertexShader,function,pShader);
 
 		if (pModifiedShader)
+		{
 			m_VSPipelineData.m_ShadersList.push_back(pModifiedShader);
+			m_VSPipelineData.m_TrackedShaders.insert(pModifiedShader);
+		}
 		HOOK_GET_DEVICE(ppShader, Proxy_VertexShader_GetDevice, Original_VertexShader_GetDevice);
 	}
 
@@ -88,7 +91,10 @@ STDMETHODIMP CBaseStereoRenderer::CreatePixelShader(CONST DWORD* pFunction, IDir
 		DUMP_CMD_ALL(CreatePixelShader,function,pShader);
 
 		if (pModifiedShader)
+		{
 			m_PSPipelineData.m_ShadersList.push_back(pModifiedShader);
+			m_PSPipelineData.m_TrackedShaders.insert(pModifiedShader);
+		}
 		HOOK_GET_DEVICE(ppShader, Proxy_PixelShader_GetDevice, Original_PixelShader_GetDevice);
 	}
 
