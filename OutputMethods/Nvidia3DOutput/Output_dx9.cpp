@@ -68,7 +68,7 @@ Nvidia3DOutput::Nvidia3DOutput(DWORD mode, DWORD spanMode)
    * shared-memory ring.  The DLL runs under Wine/Proton, so it cannot libusb
    * itself; instead each present pushes the eye being shown into the ring and
    * the helper fires the shutter packet.  There are no per-frame sockets --
-   * just an atomic ring push plus a fire-and-forget one-byte datagram wake.
+   * just an atomic ring push.
    *
    * There is no NvAPI_Stereo_SetActiveEye handoff: under Wine/Proton there is
    * no real NVIDIA 3D Vision driver to hand off to (nvapi64.dll beside the
@@ -134,7 +134,16 @@ HRESULT Nvidia3DOutput::Output(bool bLeft, CBaseSwapChain *pSwapChain,
 
   bool eye = bLeft;
 
-  if (m_bSwapEyes)
+  // Eye polarity: the static config swap (OutputMode 1 = "Swapped eyes",
+  // `m_bSwapEyes`) combined with the host's RUNTIME swap request
+  // (`FLAG_INVERT_EYES` on the shared header, set by nvstusb-host's emitter
+  // button).  Both invert by swapping which eye surface is presented AND the
+  // reported eye together -- the glasses' shutter cadence is untouched, so the
+  // fix costs no extra dark/black period (the old host-side fix shifted the
+  // whole shutter phase by one slot, holding one eye -- visibly uncomfortable).
+  // Polling the flag every present is a cheap relaxed read of the same mapped
+  // header the ring lives on.
+  if (m_bSwapEyes ^ m_emitter.ShouldInvertEyes())
     eye = !eye;
 
   IDirect3DSurface9 *view = eye ? pSwapChain->GetRightBackBufferRT()

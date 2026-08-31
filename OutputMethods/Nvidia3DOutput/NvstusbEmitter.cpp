@@ -1,10 +1,10 @@
 /*
  * NvstusbEmitter.cpp -- producer side of the shared-memory emitter link.
  *
- * Mirrors nvstusb-host/src/shm.rs.  The host helper `nvstusb-host` owns the
- * USB emitter; this DLL is the single producer of eye-swap commands and sends
- * a fire-and-forget one-byte UDP datagram to wake it.  There is no per-frame
- * request/response and no per-frame block -- just the atomic ring push.
+ * Mirrors nvstereo3d/src/shm.rs.  The host helper `nvstereo3d` owns the
+ * USB emitter; this DLL is the single producer of eye-swap commands.  There is
+ * no per-frame request/response and no per-frame block -- just the atomic ring
+ * push.
  */
 
 #include "stdafx.h"
@@ -19,7 +19,6 @@ namespace {
 // so Z:\tmp\... = /tmp/...).  Overridable with the NVSTUSB_SHM env var (e.g.
 // when Wine's drive layout differs).
 const char* kDefaultShmPath = "Z:\\tmp\\nvstusb.shm";
-const char kHostLoopback[] = "127.0.0.1";
 }  // namespace
 
 Emitter::Emitter()
@@ -29,11 +28,8 @@ Emitter::Emitter()
       m_cap(0),
       m_mask(0),
       m_version(0),
-      m_stride(NVSTUSB_SHM_SLOT_SIZE),
-      m_wake(INVALID_SOCKET),
-      m_wsInit(false) {
+      m_stride(NVSTUSB_SHM_SLOT_SIZE) {
   InitializeCriticalSection(&m_lock);
-  std::memset(&m_wakeAddr, 0, sizeof(m_wakeAddr));
 }
 
 Emitter::~Emitter() {
@@ -61,13 +57,6 @@ std::uint64_t Emitter::NowClockMonotonicUs() {
 }
 
 void Emitter::Init() {
-  if (!m_wsInit) {
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
-      m_wsInit = true;
-    }
-  }
-
   MapRegion();
   if (!m_base) {
     // No region: nothing else to do until the helper (or a later Init) creates
@@ -78,19 +67,6 @@ void Emitter::Init() {
   // Publish the config the helper reads on its next poll.
   SetRate(120.0f);
   SetAlarmDelayUs(0);
-
-  // Wake socket -- a single non-blocking datagram per enqueue.  Sendto never
-  // blocks here even if the helper is down (UDP, no receiver = dropped).
-  if (m_wake == INVALID_SOCKET) {
-    m_wake = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (m_wake != INVALID_SOCKET) {
-      u_long one = 1;
-      ioctlsocket(m_wake, FIONBIO, &one);  // never block on the wake path
-      m_wakeAddr.sin_family = AF_INET;
-      m_wakeAddr.sin_port = htons(NVSTUSB_HOST_DEFAULT_PORT);
-      m_wakeAddr.sin_addr.s_addr = inet_addr(kHostLoopback);
-    }
-  }
 }
 
 bool Emitter::MapRegion() {
@@ -212,7 +188,6 @@ bool Emitter::EnqueueSwap(bool bRight) {
   At(NVSTUSB_SHM_OFF_HEAD)->store(seq, std::memory_order_release);
   LeaveCriticalSection(&m_lock);
 
-  Wake();
   return true;
 }
 
@@ -268,20 +243,15 @@ bool Emitter::IsReady() const {
          NVSTUSB_SHM_STATUS_READY;
 }
 
-void Emitter::Wake() {
-  if (m_wake == INVALID_SOCKET) {
-    return;
+bool Emitter::ShouldInvertEyes() const {
+  if (!m_base) {
+    return false;
   }
-  const char c = 'W';
-  sendto(m_wake, &c, 1, 0, reinterpret_cast<const sockaddr*>(&m_wakeAddr),
-         sizeof(m_wakeAddr));
+  return (At(NVSTUSB_SHM_OFF_FLAGS)->load(std::memory_order_relaxed) &
+          NVSTUSB_SHM_FLAG_INVERT_EYES) != 0;
 }
 
 void Emitter::Shutdown() {
-  if (m_wake != INVALID_SOCKET) {
-    closesocket(m_wake);
-    m_wake = INVALID_SOCKET;
-  }
   if (m_base) {
     UnmapViewOfFile(m_base);
     m_base = NULL;
@@ -293,10 +263,6 @@ void Emitter::Shutdown() {
   if (m_hFile != INVALID_HANDLE_VALUE) {
     CloseHandle(m_hFile);
     m_hFile = INVALID_HANDLE_VALUE;
-  }
-  if (m_wsInit) {
-    WSACleanup();
-    m_wsInit = false;
   }
   m_cap = 0;
   m_mask = 0;

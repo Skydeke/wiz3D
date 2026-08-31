@@ -4,7 +4,8 @@
 Frame-sequential (page-flip) shutter output for NVIDIA 3D Vision style
 shutter glasses. Each eye is presented full-frame in alternating order.
 
-On every Present the output sends an 'L'/'R' UDP swap command to
-emitterd (127.0.0.1:7777, see ../../emitterd), which drives the RP2040
-3D Vision emitter's IR shuttering in phase with the frame on screen.
-Start emitterd first, then run the game under Wine/Proton.
+On every Present the output pushes the eye being shown into a shared-memory
+ring (`Z:\tmp\nvstusb.shm`) consumed by the Linux host helper
+`nvstereo3d` (see the nvstereo3d repo), which anchors the emitter's IR
+shuttering to the display's real vblank clock so the glasses lock in master
+mode. Start nvstereo3d first, then run the game under Wine/Proton.

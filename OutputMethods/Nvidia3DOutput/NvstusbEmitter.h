@@ -3,17 +3,17 @@
  *
  * The DLL runs under Wine/Proton on Linux.  It cannot use the native libusb
  * path (the host helper owns the USB emitter), so instead it talks to the
- * helper `nvstusb-host` through a shared-memory ring: the DLL is the producer
- * of eye-swap commands, the helper fires the shutter packet.  There are no
- * per-frame sockets -- the only per-frame cost is one atomic ring push plus a
- * non-blocking one-byte datagram used purely to wake the helper.
+ * helper `nvstereo3d` through a shared-memory ring: the DLL is the
+ * producer of eye-swap commands, the helper fires the shutter packet.  The
+ * only per-frame cost is one atomic ring push.
  *
- * The producer side here mirrors nvstusb-host/src/shm.rs exactly.
+ * The producer side here mirrors nvstereo3d/src/shm.rs exactly.
  */
 
 #pragma once
 
-#include <winsock2.h>
+#include <windows.h>
+
 #include <atomic>
 #include <cstdint>
 
@@ -29,7 +29,7 @@ class Emitter {
   // Opens/creates the shared region, initialises the header if it is fresh,
   // and publishes the requested config (rate + alarm delay).  Safe to call
   // even if the host helper is not running yet: the DLL just keeps enqueueing
-  // (a dropped pulse re-syncs next frame), exactly like the old UDP path.
+  // (a dropped pulse re-syncs next frame).
   void Init();
 
   // Producer-side push of one eye-swap command.  Never blocks, returns false
@@ -51,6 +51,14 @@ class Emitter {
   // Whether the helper reports the emitter ready (diagnostics).
   bool IsReady() const;
 
+  // Reads the host -> DLL "swap eyes" control bit (FLAG_INVERT_EYES in the
+  // header flags).  When the host needs a polarity fix it sets this instead of
+  // shifting the shutter phase; the DLL should satisfy it by swapping the
+  // left/right eye it renders AND reports (see Nvidia3DOutput::Output), so the
+  // glasses keep shuttering at their natural cadence (no longer dark period).
+  // A relaxed read every present is free (same shared page the ring lives on).
+  bool ShouldInvertEyes() const;
+
   void Shutdown();
 
   // Host CLOCK_MONOTONIC microseconds.  Under Wine/Proton QueryPerformanceCounter
@@ -63,7 +71,6 @@ class Emitter {
  private:
   std::atomic<std::uint32_t>* At(std::uintptr_t off) const;
   bool MapRegion();
-  void Wake();
 
   HANDLE m_hFile;
   HANDLE m_hMapping;
@@ -73,11 +80,6 @@ class Emitter {
   std::uint32_t m_mask;
   std::uint32_t m_version;   // negotiated wire version (1 = legacy, 2 = stamped)
   std::uint32_t m_stride;    // slot stride currently in use (8 or 16 bytes)
-
-  // Wake datagram socket.
-  SOCKET m_wake;
-  sockaddr_in m_wakeAddr;
-  bool m_wsInit;
 };
 
 }  // namespace Nvstusb

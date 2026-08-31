@@ -29,8 +29,8 @@ Nvidia3DOutput::Nvidia3DOutput( DWORD nMode_, DWORD nSpanMode_ )
 	 * Drive the NVIDIA 3D Vision emitter through the Linux host helper
 	 * `nvstusb-host` via a shared-memory ring (see NvstusbEmitter): each
 	 * present pushes the eye being shown; the helper owns the USB device and
-	 * fires the shutter packet. No per-frame sockets, just an atomic push +
-	 * a fire-and-forget one-byte datagram wake. There is no NvAPI handoff --
+	 * fires the shutter packet. No per-frame sockets, just an atomic ring
+	 * push. There is no NvAPI handoff --
 	 * under Wine/Proton there is no real 3D Vision driver (see Output_dx9).
 	 */
 	m_emitter.Init();
@@ -52,7 +52,14 @@ void Nvidia3DOutput::Output( bool bLeft_, D3DSwapChain* pSwapChain_, RECT* pDest
 	if ( hPrimary.pDrvPrivate == NULL )
 		return;
 
-	bool bUseLeft						= m_bSwapEyes ? !bLeft_ : bLeft_;
+	// Eye polarity: the static config swap (OutputMode 1 = "Swapped eyes",
+	// `m_bSwapEyes`) combined with the host's RUNTIME swap request
+	// (`FLAG_INVERT_EYES` on the shared header, set by nvstusb-host's emitter
+	// button).  Both invert by picking the opposite eye surface AND reporting
+	// the opposite eye to the ring (`EnqueueSwap(!bUseLeft)`) together, so the
+	// glasses' shutter cadence is untouched and the fix costs no longer dark
+	// period.  A relaxed read of the already-mapped header every present.
+	bool bUseLeft		= (m_bSwapEyes ^ m_emitter.ShouldInvertEyes()) ? !bLeft_ : bLeft_;
 	// Open the shutter for the surface actually being presented.
 	m_emitter.EnqueueSwap( !bUseLeft );
 	// Publish the target monitor's EDID base so the Linux host re-anchors the

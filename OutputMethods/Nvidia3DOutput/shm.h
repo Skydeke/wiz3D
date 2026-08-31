@@ -5,9 +5,7 @@
  * The DLL (running under Wine/Proton) maps a backing file that the host helper
  * also maps.  The DLL is the single producer of eye-swap commands into a
  * lock-free ring; the helper owns the USB IR emitter and consumes the ring,
- * firing the shutter packet each present.  A non-blocking one-byte UDP
- * datagram wakes the helper (the ring is the source of truth, so a dropped
- * wake is harmless).
+ * firing the shutter packet each present (the ring is the source of truth).
  *
  * WIRE VERSIONS
  * -------------
@@ -73,7 +71,7 @@ extern "C" {
 /* Window owner -> helper target display (the header's spare bytes, 52..=63).
  * A fixed 12-byte, null-terminated ASCII name of the DRM connector (DP-2,
  * HDMI-A-1, ...) the game window is actually on, written by whoever owns the
- * window whenever it changes heads (the 3dv3d demo via winit's
+ * window whenever it changes heads (the nvstereo-calibrate demo via winit's
  * current_monitor().name(), or this DLL via the target monitor's EDID).  The
  * helper re-anchors its vblank clock to this connector when the value changes.
  * Empty = no signal.  Mirrors OFF_CONNECTOR / CONNECTOR_LEN in shm.rs. */
@@ -95,6 +93,15 @@ extern "C" {
  * version-2 region; a legacy producer (version 1 / no bit) gets the FIFO+hold
  * fallback. */
 #define NVSTUSB_SHM_FLAG_SLOT_TIME_US   (1u << 2)
+/* Host -> DLL control bit: "swap the left/right eye you render AND report to
+ * the ring".  The host sets it (e.g. the emitter 3D button in phase-pinned
+ * mode) when a polarity fix is needed.  The DLL must satisfy this WITHOUT
+ * shifting the glasses' shutter phase -- it inverts its own rendering, so the
+ * glasses keep shuttering at their natural cadence and there is no longer
+ * dark/black period (the old host-side fix re-pinned the schedule by one
+ * period, holding one eye for the extra slot -- visibly uncomfortable).  The
+ * DLL polls this bit on every present and applies the swap in `Output()`. */
+#define NVSTUSB_SHM_FLAG_INVERT_EYES    (1u << 3)
 
 /* Eye index in a ring slot (DLL -> helper). */
 #define NVSTUSB_SHM_EYE_LEFT  0u
@@ -125,9 +132,6 @@ static_assert(sizeof(NVSTUSB_RING_SLOT) == NVSTUSB_SHM_SLOT_SIZE_STAMPED,
 static_assert(sizeof(NVSTUSB_RING_SLOT) == 16u,
               "NVSTUSB_RING_SLOT must stay a 16-byte slot");
 #endif
-
-/* Default wake UDP port on the host helper. */
-#define NVSTUSB_HOST_DEFAULT_PORT 8777u
 
 #ifdef __cplusplus
 }

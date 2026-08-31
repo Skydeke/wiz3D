@@ -2,7 +2,7 @@
  * NvstusbMonitor.h -- publishes the game window's target display to the Linux
  * host helper so it can re-anchor the shutter to the right head.
  *
- * The 3dv3d Linux demo detects its own window's connector perfectly (winit's
+ * The nvstereo-calibrate Linux demo detects its own window's connector perfectly (winit's
  * current_monitor() yields the DRM name, e.g. DP-2).  Under Wine there is no
  * such Linux-side handle, so this DLL does the Windows analogue: it derives
  * the monitor the game window is being presented to and reads that monitor's
@@ -15,7 +15,7 @@
  * NOTE: when two connectors share one physical panel/EDID (e.g. DP-1 and
  * DP-2 both report SAM_707A) an EDID base cannot pick between them; the host
  * then uses its connected/first-match tiebreak.  The exact connector name is
- * only auto-resolvable from the Linux windowing layer (the 3dv3d demo), which
+ * only auto-resolvable from the Linux windowing layer (the nvstereo-calibrate demo), which
  * is the fully-unambiguous path; this file is the practical Windows-side
  * fallback for the common distinct-monitor case.
  */
