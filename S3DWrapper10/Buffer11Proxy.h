@@ -88,6 +88,19 @@ public:
     // A copy or a boxed write filled the buffer behind the shadow's back: nothing may be rebuilt from it until the
     // next whole write.
     void ForgetShadow() { m_shadow.clear(); ++m_writeSeq; }
+    // A dynamic constant buffer whose Map returns this CPU shadow instead of the driver's mapped pointer. Under Proton
+    // the mapped memory can be write-combined, making the read back at Unmap far more expensive than the draw; the game
+    // writes cached memory here and Context11Proxy::Unmap uploads it to the real left buffer before mirroring the right.
+    void MakeMappedShadow(size_t byteWidth, const void* initialData);
+    bool HasMappedShadow() const { return m_mappedShadow; }
+    bool MappedShadowReady(size_t byteWidth) const { return m_mappedShadow && m_shadow.size() == byteWidth; }
+    size_t MappedShadowBytes() const { return m_shadow.size(); }
+    unsigned char* MappedShadowData() { return m_shadow.data(); }
+    // The game already wrote this buffer's shadow through MappedShadowData: the bytes are current, only the change
+    // counter the draw patch keys on needs updating (no second copy through SetShadow).
+    void MarkShadowWritten() { ++m_writeSeq; }
+    void SetMappedShadowActive(bool v) { m_mappedShadowActive = v; }
+    bool MappedShadowActive() const { return m_mappedShadowActive; }
     // The shift is part of the key, as the eye offset is baked into the bytes: a buffer the game stops rewriting would
     // otherwise keep an old separation.
     bool NeedsDrawPatch(DWORD crc, float shift) const
@@ -177,6 +190,7 @@ private:
     unsigned       m_invCheckSeq = 0xFFFFFFFFu;
     float          m_invCheckShift = 0.f, m_invCheckConv = 0.f;
     std::vector<unsigned char> m_shadow;
+    bool           m_mappedShadow = false, m_mappedShadowActive = false;
     bool           m_ring = false;
     std::vector<unsigned char> m_ringShadow;
     std::vector<unsigned char> m_ringForeign;

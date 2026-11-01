@@ -52,6 +52,10 @@ enum OutputModeId
     OUTMODE_KATANGA              = 12,  // 0.5.0: produces a shared wide-SBS DX11 texture Katanga picks
                                         //        up and displays. bo3b's open-source stereo viewer.
                                         //        See project_katanga_output memory for the protocol.
+    OUTMODE_NVIDIA3D              = 13,  // Nvidia3DOutput: frame-sequential shutter glasses driven
+                                        //        through the NVSTUSB shared-memory emitter. DX7-9
+                                        //        load the plugin DLL; DX10-11 implement it natively in
+                                        //        the COM-wrap (per-eye page-flip + emitter).
 };
 
 struct OutputModeEntry
@@ -116,6 +120,11 @@ static const OutputModeEntry kOutputModeTable[] =
     // here is a last-resort fallback to SideBySideOutput if the shared-
     // handle creation fails (user still sees stereo on-screen as SBS).
     { OUTMODE_KATANGA,              "Katanga",                "SideBySideOutput",            0 },
+    // Nvidia3DOutput: frame-sequential shutter glasses (NVSTUSB emitter). The
+    // legacy DLL column is the plugin filename the DX7-9 loader looks up; the
+    // DX10-11 COM-wrap recognises the same name natively (see
+    // AdapterFunctions::Nvidia3DOutputSelected).
+    { OUTMODE_NVIDIA3D,             "Nvidia3DOutput",         "Nvidia3DOutput",              0 },
     // --- Ultra-short bare-mode aliases (user convenience). "SBS" means
     //     HalfSBS, "TAB" means HalfTAB -- picking the common half variants.
     { OUTMODE_HALF_SIDE_BY_SIDE,    "SBS",                    "SideBySideOutput",            0 },

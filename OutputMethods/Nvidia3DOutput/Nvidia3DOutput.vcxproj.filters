@@ -17,6 +17,12 @@
     </None>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\Shared\NvstusbEmitter.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Shared\NvstusbMonitor.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Output_dx10.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

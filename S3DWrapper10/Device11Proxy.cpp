@@ -975,6 +975,22 @@ HRESULT STDMETHODCALLTYPE Device11Proxy::CreateBuffer(
                            pDesc->ByteWidth, (int)pDesc->Usage);
     }
 
+    // Proton's mapped dynamic CB memory can be write-combined: reading it back at Unmap costs far more than the draw
+    // (NieR: 62.8 ms for 1.8 MB/frame). Let the game write a cached shadow; Unmap commits it to the real left buffer and
+    // keeps the existing write-time mirror to the right sibling.
+    if (gInfo.DuplicateDraws && gInfo.UseCOMWrapReplay &&
+        pDesc && !bufProxy->IsRing() &&
+        pDesc->Usage == D3D11_USAGE_DYNAMIC &&
+        (pDesc->CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) &&
+        (pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
+        (pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS) == 0 &&
+        pDesc->ByteWidth > 0 && pDesc->ByteWidth <= Buffer11Proxy::kMaxShadowBytes)
+    {
+        bufProxy->MakeMappedShadow(pDesc->ByteWidth,
+                                   pInitialData && pInitialData->pSysMem ? pInitialData->pSysMem : nullptr);
+        NVDM_TRACE_FIRST_N(8, "  Device11Proxy::CreateBuffer: mapped CB shadow %u B\n", pDesc->ByteWidth);
+    }
+
     // Right-eye sibling for CBs and UAV-capable buffers. Alloc failure is
     // non-fatal: the sibling stays null and that buffer's data stays shared.
     if (gInfo.DuplicateDraws && pDesc &&

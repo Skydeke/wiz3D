@@ -6,8 +6,8 @@
 #pragma once
 
 #include "OutputMethod_dx9.h"
-#include "NvstusbEmitter.h"
-#include "NvstusbMonitor.h"
+#include "..\..\Shared\NvstusbEmitter.h"
+#include "..\..\Shared\NvstusbMonitor.h"
 
 namespace DX9Output
 {

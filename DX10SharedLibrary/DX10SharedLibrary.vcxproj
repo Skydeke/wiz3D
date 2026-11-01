@@ -294,6 +294,14 @@
     <ClCompile Include="..\Shared\PanelNativeSize.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <!-- NVSTUSB shutter emitter: shared by the Nvidia3DOutput plugin (DX9/DDI)
+         and SwapChain11Proxy's native COM-wrap shutter mode. -->
+    <ClCompile Include="..\Shared\NvstusbEmitter.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\Shared\NvstusbMonitor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\S3DWrapper10\OSDRenderer.cpp" />
     <ClCompile Include="..\S3DWrapper10\LaserSightRenderer.cpp" />
     <ClCompile Include="..\S3DWrapper10\AutoFocus.cpp" />

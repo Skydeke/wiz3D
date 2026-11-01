@@ -2,7 +2,6 @@
  * NvstusbMonitor.cpp -- see NvstusbMonitor.h.
  */
 
-#include "stdafx.h"
 #include "NvstusbMonitor.h"
 #include "NvstusbEmitter.h"
 

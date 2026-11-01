@@ -1,8 +1,8 @@
 #pragma once
 
 #include "OutputMethod_dx10.h"
-#include "NvstusbEmitter.h"
-#include "NvstusbMonitor.h"
+#include "..\..\Shared\NvstusbEmitter.h"
+#include "..\..\Shared\NvstusbMonitor.h"
 
 namespace DX10Output
 {

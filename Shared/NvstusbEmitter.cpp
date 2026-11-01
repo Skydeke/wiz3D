@@ -7,7 +7,6 @@
  * push.
  */
 
-#include "stdafx.h"
 #include "NvstusbEmitter.h"
 
 #include <cstring>

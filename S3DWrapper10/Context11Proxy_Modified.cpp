@@ -1353,6 +1353,31 @@ HRESULT STDMETHODCALLTYPE Context11Proxy::Map(
         pMappedResource->RowPitch = pMappedResource->DepthPitch = (UINT)buf->RingSize();
         return S_OK;
     }
+    // A shadow-backed dynamic CB: the game writes cached bytes; Unmap commits them to the real left buffer and runs the
+    // existing write-time mirror to the right. Under Proton the driver's mapped CB memory can be write-combined, so
+    // reading it back at Unmap is the cost this avoids (Device11Proxy::CreateBuffer makes the shadow).
+    if (buf && buf->HasMappedShadow() && pMappedResource &&
+        gInfo.DuplicateDraws && gInfo.UseCOMWrapReplay &&
+        (MapType == D3D11_MAP_WRITE_DISCARD || MapType == D3D11_MAP_WRITE_NO_OVERWRITE ||
+         MapType == D3D11_MAP_WRITE || MapType == D3D11_MAP_READ_WRITE))
+    {
+        // The shadow's size is the buffer's byte width: no GetDesc COM call per constant-buffer Map.
+        const size_t shadowBytes = buf->MappedShadowBytes();
+        if (shadowBytes && buf->MappedShadowReady(shadowBytes))
+        {
+            pMappedResource->pData = buf->MappedShadowData();
+            pMappedResource->RowPitch = pMappedResource->DepthPitch = (UINT)shadowBytes;
+            ActiveMap am;
+            am.resource    = pResource;
+            am.subresource = Subresource;
+            am.mapType     = MapType;
+            am.mappedData  = pMappedResource->pData;
+            am.byteWidth   = (UINT)shadowBytes;
+            m_activeMaps.push_back(am);
+            buf->SetMappedShadowActive(true);
+            return S_OK;
+        }
+    }
     // Texture1D/3D too: d3d11 must get the real resource, never our proxy.
     ID3D11Resource*   realRes = UnwrapResourceForEye(pResource, false);
     HRESULT hr;
@@ -1395,7 +1420,7 @@ HRESULT STDMETHODCALLTYPE Context11Proxy::Map(
 
 // The registers the bound VS reads as projection matrices at the slots this buffer occupies. boundToVS: it is bound to
 // that VS, so "none here" is final, as UE3 reuses one buffer per slot.
-static void AnalyzerTargetsForCB(Device11Proxy* parent, void* boundVS,
+static void AnalyzerTargetsForCB(const ShaderAnalysis11Result* info, void* boundVS,
                                  ID3D11Buffer* const* boundVSCBs,
                                  ID3D11Resource* pResource,
                                  std::vector<EyeShiftMatrix>& targets,
@@ -1403,13 +1428,12 @@ static void AnalyzerTargetsForCB(Device11Proxy* parent, void* boundVS,
 {
     analyzerKnows = false;
     boundToVS = false;
-    if (!boundVS || !parent) return;
-    const ShaderAnalysis11Result* info = parent->LookupShaderProjection(boundVS);
-    if (!info || !info->parsed) return;
+    if (!boundVS || !info || !info->parsed) return;
     analyzerKnows = true;
     // Only a shader with projection matrices somewhere is authoritative about a buffer it binds but reads none from: a
     // matrix-less (UI, post) shader knows nothing, and Far Cry 4 writes its shared view buffer under one.
     const bool vsHasMatrices = !info->projection.matrixData.cb.empty();
+    if (!vsHasMatrices) return;   // no register table to walk, and boundToVS is false either way
     for (UINT slot = 0; slot < Context11Proxy::kMaxCBs; ++slot)   // == kMaxVSCBSlots
     {
         if (static_cast<ID3D11Resource*>(boundVSCBs[slot]) != pResource) continue;
@@ -1431,6 +1455,14 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
     Buffer11Proxy*    buf = TryUnwrapBuffer(pResource);
     // A ring constant buffer was never mapped for real: the shadow changed, and its bound ranges resync at the draw.
     if (buf && buf->IsRing() && gInfo.DuplicateDraws) { buf->MarkRingWritten(); return; }
+    // A shadow-backed CB was never mapped on the real context, so this Unmap must not forward to it. Set the flag
+    // before the loop below forgets the entry.
+    const bool shadowMap = buf && buf->MappedShadowActive();
+    if (shadowMap) buf->SetMappedShadowActive(false);
+    // The shader analysis already carries each bound shader's CRC: reuse it instead of looking the same shader up again
+    // for every constant-buffer write.
+    const DWORD boundVSCRC = m_boundInfo[0] ? m_boundInfo[0]->crc32 : 0;
+    const DWORD boundPSCRC = m_boundInfo[1] ? m_boundInfo[1]->crc32 : 0;
     // Same Texture1D/3D gap as Map above.
     ID3D11Resource*   realRes = UnwrapResourceForEye(pResource, false);
 
@@ -1445,13 +1477,28 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
         if (it->resource != pResource || it->subresource != Subresource) continue;
         if (it->mappedData && it->byteWidth)
         {
-            std::vector<unsigned char>& bytes = m_cbScratch;   // reused: no allocation per write
-            bytes.resize(it->byteWidth);
+            // A mapped shadow is already the cached copy: use it in place. Copying it into the scratch only to copy it
+            // back into the buffer's shadow was two whole-buffer passes per write with no new information.
+            const bool directShadow = shadowMap && buf &&
+                                      buf->MappedShadowReady(it->byteWidth) &&
+                                      it->mappedData == buf->MappedShadowData();
+            const unsigned char* bytesData = nullptr;
+            size_t bytesSize = it->byteWidth;
+            if (directShadow)
             {
-                ScopedTicks r_(m_time.mapRead);
-                memcpy(bytes.data(), it->mappedData, it->byteWidth);
+                bytesData = buf->Shadow().data();
             }
-            if (gInfo.CollectDebugInformation) m_time.mapBytes += it->byteWidth;
+            else
+            {
+                std::vector<unsigned char>& bytes = m_cbScratch;   // reused: no allocation per write
+                bytes.resize(it->byteWidth);
+                {
+                    ScopedTicks r_(m_time.mapRead);
+                    memcpy(bytes.data(), it->mappedData, it->byteWidth);
+                }
+                bytesData = bytes.data();
+            }
+            if (gInfo.CollectDebugInformation) m_time.mapBytes += bytesSize;
             UINT subres = it->subresource;
             D3D11_MAP mapType = it->mapType;
             ComRefHolder resRef(pResource);
@@ -1463,16 +1510,16 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
             std::vector<EyeShiftMatrix> targets;
             // analyzerKnows: the bound VS was parsed, so empty targets mean "no projection matrix here", not "unknown".
             bool analyzerKnows = false, boundToVS = false;
-            AnalyzerTargetsForCB(m_parent, m_boundVS, m_boundVSCBs, pResource,
+            AnalyzerTargetsForCB(m_boundInfo[0], m_boundVS, m_boundVSCBs, pResource,
                                  targets, analyzerKnows, boundToVS);
 
             // Profile-declared matrices on top of the analyzer's; a profile hit also counts as knowing this buffer.
+            // The CRCs are the ones the shader analysis already carries, so this path needs no extra map lookup per
+            // constant-buffer write.
             size_t beforeProfile = targets.size();
-            AddProfileMatrixTargets(g_ProfileData.VSCRCData,
-                                    BoundShaderCRC(m_parent, m_boundVS),
+            AddProfileMatrixTargets(g_ProfileData.VSCRCData, boundVSCRC,
                                     m_boundVSCBs, kMaxVSCBSlots, pResource, targets);
-            AddProfileMatrixTargets(g_ProfileData.PSCRCData,
-                                    BoundShaderCRC(m_parent, m_boundPS),
+            AddProfileMatrixTargets(g_ProfileData.PSCRCData, boundPSCRC,
                                     m_boundPSCBs, kMaxPSCBSlots, pResource, targets);
             if (targets.size() != beforeProfile) analyzerKnows = true;
 
@@ -1482,9 +1529,27 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
 
             // A buffer is often written before its consumer is bound, so the targets are remembered per buffer: without
             // them such writes reached the right eye unshifted, pinned at screen depth.
-            if (Buffer11Proxy* lb = TryUnwrapBuffer(pResource))
+            if (Buffer11Proxy* lb = buf)   // already unwrapped above: no QueryInterface per constant-buffer write
             {
-                lb->SetShadow(bytes.data(), bytes.size());
+                if (directShadow) lb->MarkShadowWritten();
+                else              lb->SetShadow(bytesData, bytesSize);
+                // The game wrote our shadow, not the real left buffer: commit those bytes to the left eye now. The
+                // right-eye mirror below still applies the write-time shift exactly as it did for a real map.
+                if (shadowMap)
+                {
+                    D3D11_MAPPED_SUBRESOURCE lm = {};
+                    LARGE_INTEGER l0 = {};
+                    if (gInfo.CollectDebugInformation) QueryPerformanceCounter(&l0);
+                    HRESULT lhr;
+                    { ScopedTicks d_(m_time.mapDriver); lhr = m_real->Map(realRes, subres, D3D11_MAP_WRITE_DISCARD, 0, &lm); }
+                    if (gInfo.CollectDebugInformation) NoteSlowMap(realRes, D3D11_MAP_WRITE_DISCARD, l0.QuadPart, false);
+                    if (SUCCEEDED(lhr) && lm.pData)
+                    {
+                        memcpy(lm.pData, bytesData, bytesSize);
+                        ScopedTicks d_(m_time.mapDriver);
+                        m_real->Unmap(realRes, subres);
+                    }
+                }
                 if (!targets.empty())
                 {
                     for (size_t ti = 0; ti < targets.size(); ++ti)
@@ -1516,13 +1581,13 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
 
             // Still unidentified: deferred lighting keeps its inverse view-projection in pixel-shader-only buffers no
             // shader analysis reaches, so the bytes are tested numerically.
-            Buffer11Proxy* scanBp = TryUnwrapBuffer(pResource);
+            Buffer11Proxy* scanBp = buf;
             wiz3d::StereoMatrixState::DetectedInverse hit;
-            if (targets.empty() && !overlayWrite && gInfo.DetectInverseMatrix && bytes.size() >= 64 &&
+            if (targets.empty() && !overlayWrite && gInfo.DetectInverseMatrix && bytesSize >= 64 &&
                 scanBp && scanBp->ShouldScanForInverse())
             {
                 ++m_invScansThisFrame;
-                if (DetectInverseInCB(bytes.data(), bytes.size(), hit, m_invBestMissThisFrame))
+                if (DetectInverseInCB(bytesData, bytesSize, hit, m_invBestMissThisFrame))
                 {
                     ++m_invHitsThisFrame;
                     const BOOL itr = hit.transposed ? TRUE : FALSE;
@@ -1536,7 +1601,7 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
             else                  ++m_cbUntargetedThisFrame;
             if (targets.empty() && gInfo.CollectDebugInformation)
             {
-                const ShaderAnalysis11Result* vsInfo = m_boundVS ? m_parent->LookupShaderProjection(m_boundVS) : nullptr;
+                const ShaderAnalysis11Result* vsInfo = m_boundInfo[0];
                 const int why = !m_boundVS ? 0 : (!vsInfo || !vsInfo->parsed) ? 1
                               : vsInfo->projection.matrixData.cb.empty() ? 2 : boundToVS ? 4 : 3;
                 ++m_untargetedWhy[why];
@@ -1546,7 +1611,7 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
             // buffer no target names is copied through unshifted (no guessing).
             if (gInfo.DuplicateDraws)
             {
-                Buffer11Proxy* bp = TryUnwrapBuffer(pResource);
+                Buffer11Proxy* bp = buf;
                 ID3D11Buffer* rightBuf = bp ? bp->GetRealRight() : nullptr;
                 if (rightBuf)
                 {
@@ -1561,19 +1626,19 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
                     if (gInfo.CollectDebugInformation && rc == m_real) NoteSlowMap(rightBuf, rightMap, m0.QuadPart, true);
                     if (SUCCEEDED(rhr) && mapped.pData)
                     {
-                        memcpy(mapped.pData, bytes.data(), bytes.size());
-                        // Written while an x-flipped target is bound (a profile feature says so): the shift flips.
-                        const float sign = EyeShiftSign();
-                        float eyeShift = wiz3D_GetEffectiveEyeShift()
-                                       * ProfileShaderMultiplier(m_parent, m_boundVS) * sign;
-                        const float conv = ResolveShaderConvergence(m_parent, m_boundVS);
-                        if (sign < 0.f && !targets.empty()) ++m_flippedWritesThisFrame;
+                        memcpy(mapped.pData, bytesData, bytesSize);
                         const unsigned before = m_cbMatShiftedThisFrame, invBefore = m_invPatchedThisFrame;
                         if (!targets.empty())
                         {
+                            // Written while an x-flipped target is bound (a profile feature says so): the shift flips.
+                            const float sign = EyeShiftSign();
+                            const float eyeShift = wiz3D_GetEffectiveEyeShift()
+                                                 * ProfileShaderMultiplier(m_parent, m_boundVS) * sign;
+                            const float conv = ResolveShaderConvergence(m_parent, m_boundVS);
+                            if (sign < 0.f) ++m_flippedWritesThisFrame;
                             ApplyTargetedEyeShiftToCB(
                                 static_cast<unsigned char*>(mapped.pData),
-                                bytes.size(), eyeShift, conv, targets, true,
+                                bytesSize, eyeShift, conv, targets, true,
                                 &m_cbMatShiftedThisFrame, &m_cbMatRejectedThisFrame,
                                 &m_invPatchedThisFrame, pResource);
                             if (m_cbMatShiftedThisFrame != before) bp->MarkShifted(s_frameId);
@@ -1595,8 +1660,12 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
             // after the VS binding may have changed.
             const float profMult = ProfileShaderMultiplier(m_parent, m_boundVS);
             const float profConv = ResolveShaderConvergence(m_parent, m_boundVS);
+            // A replay outlives this Unmap: it needs its own bytes, not the buffer's shadow (which the next write
+            // replaces). This branch is the no-duplication path, where the scratch snapshot was already the copy.
+            std::vector<unsigned char> replayBytes;
+            if (!gInfo.DuplicateDraws) replayBytes.assign(bytesData, bytesData + bytesSize);
             m_frameCommands.emplace_back(
-                [this, resRef, subres, bytes, mapType, targets, profMult, profConv]()
+                [this, resRef, subres, replayBytes, mapType, targets, profMult, profConv]()
                 {
                     if (m_activeEye != Eye::Right) return;
                     auto* gameRes = static_cast<ID3D11Resource*>(resRef.p);
@@ -1604,20 +1673,20 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
                     D3D11_MAPPED_SUBRESOURCE mapped = {};
                     if (FAILED(m_real->Map(real, subres, mapType, 0, &mapped))
                         || !mapped.pData) return;
-                    memcpy(mapped.pData, bytes.data(), bytes.size());
+                    memcpy(mapped.pData, replayBytes.data(), replayBytes.size());
                     float eyeShift = wiz3D_GetEffectiveEyeShift() * profMult;
                     if (!targets.empty())
                     {
                         ApplyTargetedEyeShiftToCB(
                             static_cast<unsigned char*>(mapped.pData),
-                            bytes.size(), eyeShift, profConv, targets, false,
+                            replayBytes.size(), eyeShift, profConv, targets, false,
                             &m_cbMatShiftedThisFrame, &m_cbMatRejectedThisFrame,
                             &m_invPatchedThisFrame, gameRes);
                     }
                     else
                     {
                         ApplyEyeShiftToCB(static_cast<unsigned char*>(mapped.pData),
-                                          bytes.size(), eyeShift);
+                                          replayBytes.size(), eyeShift);
                     }
                     m_real->Unmap(real, subres);
                 });
@@ -1626,8 +1695,11 @@ void STDMETHODCALLTYPE Context11Proxy::Unmap(ID3D11Resource* pResource, UINT Sub
         break;
     }
 
-    ScopedTicks d_(m_time.mapDriver);
-    m_real->Unmap(realRes, Subresource);
+    if (!shadowMap)
+    {
+        ScopedTicks d_(m_time.mapDriver);
+        m_real->Unmap(realRes, Subresource);
+    }
 }
 
 void Context11Proxy::DoUpdateSubresource(
@@ -1699,7 +1771,7 @@ void Context11Proxy::DoUpdateSubresource(
                 // consumes them), learned registers only where no parsed VS has this buffer bound.
                 std::vector<EyeShiftMatrix> targets;
                 bool analyzerKnows = false, boundToVS = false;
-                AnalyzerTargetsForCB(m_parent, m_boundVS, m_boundVSCBs, pDstResource,
+                AnalyzerTargetsForCB(m_boundInfo[0], m_boundVS, m_boundVSCBs, pDstResource,
                                      targets, analyzerKnows, boundToVS);
                 if (!targets.empty())
                 {

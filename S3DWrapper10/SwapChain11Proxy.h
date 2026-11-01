@@ -32,6 +32,8 @@ typedef D3DCOLORVALUE DXGI_RGBA;     // see DXGIDeviceProxy.h — bundled
 #include "ShiftFinder11.h"           // 0.4.1 AutoFocus / LaserSight image correlator
 #include "..\Shared\KatangaProducer.h" // 0.5.0 Katanga shared-texture producer
 #include "..\Shared\NV3DOutput.h"      // 0.5.0 NV3D-Lib shutter-glass output
+#include "..\Shared\NvstusbEmitter.h"  // Nvidia3DOutput native shutter emitter (shared-memory)
+#include "..\Shared\NvstusbMonitor.h"  // target-display publication for the emitter
 
 // SR-Lib (ThirdPartyLibs/SR-Lib_v2.0.0): lightfield weave for Simulated
 // Reality displays. Forward-declared so only the .cpp includes SR.hpp.
@@ -230,6 +232,42 @@ private:
     bool    RunNV3DGlasses(ID3D11DeviceContext* ctx);
     void    ReleaseNV3DGlasses();
 
+    // Native Nvidia3DOutput shutter mode (<OutputMethodDll>=Nvidia3DOutput).
+    // Each Present blits ONE eye full-frame into the real BB and pushes the
+    // matching eye into the NVSTUSB shared-memory ring; the Linux host helper
+    // (nvstereo3d) anchors the emitter to the display's vblank clock. The
+    // eye alternates every Present, so the game's frame rate halves on screen
+    // exactly like the DX9 SHUTTER_MODE_SIMPLE path. Selected when the config
+    // pins the Nvidia3DOutput plugin (see AdapterFunctions::Nvidia3DOutputSelected).
+    bool    Nvidia3DSelected() const;
+    bool    RunNvidia3DShutter(ID3D11DeviceContext* ctx);
+    // Push `right` into the ring (when enqueue is set) and blit that eye
+    // full-frame into the real BB. Split out so PresentFrame can flip the
+    // paired eye too (frame-sequential double-present: a 60 fps-capped game
+    // still gets both eyes shown each frame, i.e. 60 Hz/eye on a 120 Hz
+    // display). With stereo off the same blit draws the mono left eye once,
+    // without opening the shutter.
+    bool    BlitNvidia3DShutterEye(ID3D11DeviceContext* ctx, bool right, bool enqueue = true);
+    void    ReleaseNvidia3DShutter();
+    // Frame-sequential shutter needs the display flipping at 2x the game rate.
+    // Picks the closest 120 Hz mode for the (fullscreen) swap chain and applies
+    // it via ResizeTarget/ResizeBuffers; updates `desc` in place. No-op on a
+    // windowed chain (it follows the compositor's refresh).
+    void    ApplyShutterRefreshRate(DXGI_SWAP_CHAIN_DESC& desc);
+    // Re-acquire the RTV on the CURRENT real back buffer. A flip-model swap
+    // chain rotates buffers on Present, so a cached RTV goes stale between the
+    // two shutter flips and the second eye lands in a buffer being scanned out
+    // (tearing). Cheap no-op-ish for the bitblt model.
+    HRESULT RefreshRealBBRTV();
+
+    // OSD + laser-sight overlays drawn on top of the real BB. Split out so the
+    // shutter double-present can stamp them onto BOTH eyes (otherwise the
+    // paired-eye blit would overwrite them and they'd only show on one eye).
+    // TickOverlays advances the OSD animation once per frame; DrawOverlays is
+    // idempotent and may run once per eye.
+    void    TickOverlays();
+    void    DrawOverlays(ID3D11DeviceContext* ctx);
+
     IDXGISwapChain*  m_real;     // owned (released in dtor)
     IDXGISwapChain1* m_real1;    // optional, owned, nullable
     // QI'd in ctor from m_real; null on older runtimes, in which case the
@@ -278,6 +316,7 @@ private:
     ID3D11PixelShader*        m_compositePS_RowInterleaved  = nullptr;  // mode 6 (row-polarised displays)
     ID3D11PixelShader*        m_compositePS_ColInterleaved   = nullptr;  // mode 7 (column-polarised displays)
     ID3D11PixelShader*        m_compositePS_Checkerboard     = nullptr;  // mode 8 (DLP-Link projectors)
+    ID3D11PixelShader*        m_compositePS_Eye              = nullptr;  // Nvidia3DOutput: single-eye full-frame blit
     ID3D11SamplerState*       m_compositeSampler;
     // Point sampler for the interleaved + checkerboard modes where
     // screen-space pixel parity selects the eye and any linear filtering
@@ -307,6 +346,21 @@ private:
     // NV3D-Lib output. Owns an NV3D::InterfaceDX11 (hidden D3D9Ex FSE
     // popup); SBS source is the Katanga one shared above.
     wiz3d::NV3DOutputDX11     m_NV3D;
+
+    // Nvidia3DOutput native shutter state. m_nvstusb is the shared-memory
+    // emitter producer (same NVSTUSB ring protocol the DX9 plugin uses).
+    // Each game frame shows BOTH eyes (frame-sequential double-present):
+    // m_nvstusbEyeRight is the first eye of the frame, m_nvstusbActiveFrame
+    // tells PresentFrame the shutter ran so it flips the paired eye too.
+    // m_nvstusbFailed latches a setup failure so we stop retrying and fall
+    // back to the normal composite.
+    Nvstusb::Emitter          m_nvstusb;
+    Nvstusb::MonitorPublish   m_nvstusbMonitor;
+    bool                      m_nvstusbInited      = false;
+    bool                      m_nvstusbEyeRight    = false;  // first eye of the current frame
+    bool                      m_nvstusbActiveFrame  = false;  // shutter ran for this Present
+    bool                      m_nvstusbFailed      = false;
+
     ID3D11Texture2D*          m_katangaSBSTex = nullptr;
     ID3D11RenderTargetView*   m_katangaSBSRTV = nullptr;
     UINT                      m_katangaSBSW   = 0;

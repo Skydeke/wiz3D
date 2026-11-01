@@ -110,6 +110,18 @@ void WrapD3D11DeviceAndContext(void** ppDeviceInOut, void** ppContextInOut)
 {
     if (!ppDeviceInOut || !*ppDeviceInOut) return;
 
+    // Honor the documented UseCOMWrap rollback, and never COM-wrap when a
+    // classic OutputMethod plugin is configured: such a plugin only exists on
+    // the DDI D3DDeviceWrapper (loaded via the DDI CreateDevice hook), which
+    // the COM-wrap path replaces. Leaving the real device in place lets the
+    // legacy DDI path drive the plugin, exactly as before the Option B patch.
+    if (!gInfo.UseCOMWrap || UsesLegacyOutputPlugin())
+    {
+        DDILog("WrapD3D11DeviceAndContext: COM device wrap skipped (UseCOMWrap=%d legacyPlugin=%d)\n",
+               (int)gInfo.UseCOMWrap, (int)UsesLegacyOutputPlugin());
+        return;
+    }
+
     auto* realDevice  = static_cast<ID3D11Device*>(*ppDeviceInOut);
 
     // Cache hit: the real device is already wrapped. Return the existing
@@ -350,12 +362,20 @@ wiz3D_WrapD3D11DeviceAndContext(void** ppDeviceInOut, void** ppContextInOut)
 extern "C" __declspec(dllexport) void
 wiz3D_WrapD3D10Device(void** ppDeviceInOut)
 {
-    // DX10 Option B Stage 1: pure-passthrough wrap. Same gate as DX11 —
-    // we always wrap when called so the legacy DDI path stays disabled
-    // (the d3d10 dllmain only calls this when UseCOMWrap is on). The
-    // wrapped device returns itself for ID3D10Device QI and the private
-    // IID_wiz3D_Device10Proxy for cross-DLL identity probes.
+    // DX10 Option B Stage 1: pure-passthrough wrap. The wrapped device
+    // returns itself for ID3D10Device QI and the private
+    // IID_wiz3D_Device10Proxy for cross-DLL identity probes. Skipped when a
+    // classic OutputMethod plugin is configured (see UsesLegacyOutputPlugin)
+    // so the legacy DDI path can load and drive it.
     if (!ppDeviceInOut || !*ppDeviceInOut) return;
+    // Same arbitration as the DX11 path: a classic OutputMethod plugin needs
+    // the legacy DDI D3DDeviceWrapper, so don't COM-wrap the device away from it.
+    if (!gInfo.UseCOMWrap || UsesLegacyOutputPlugin())
+    {
+        DDILog("WrapD3D10Device: COM device wrap skipped (UseCOMWrap=%d legacyPlugin=%d)\n",
+               (int)gInfo.UseCOMWrap, (int)UsesLegacyOutputPlugin());
+        return;
+    }
     auto* realDevice  = static_cast<ID3D10Device*>(*ppDeviceInOut);
     auto* deviceProxy = new wiz3d::Device10Proxy(realDevice);
     DDILog("WrapD3D10Device: realDevice=%p -> wiz3d::Device10Proxy=%p\n",
@@ -368,9 +388,10 @@ wiz3D_WrapD3D10SwapChain(void** ppSwapChainInOut, void* pWrappedDevice)
 {
     if (!ppSwapChainInOut || !*ppSwapChainInOut) return;
     if (!pWrappedDevice) return;
-    if (!gInfo.UseCOMWrapSwapChain)
+    if (!gInfo.UseCOMWrapSwapChain || UsesLegacyOutputPlugin())
     {
-        DDILog("wiz3D_WrapD3D10SwapChain: UseCOMWrapSwapChain=0 -- passing through unwrapped\n");
+        DDILog("wiz3D_WrapD3D10SwapChain: passing through unwrapped (UseCOMWrapSwapChain=%d legacyPlugin=%d)\n",
+               (int)gInfo.UseCOMWrapSwapChain, (int)UsesLegacyOutputPlugin());
         return;
     }
     auto* deviceProxy = reinterpret_cast<wiz3d::Device10Proxy*>(pWrappedDevice);
@@ -405,9 +426,10 @@ wiz3D_WrapSwapChain(void** ppSwapChainInOut, void* pWrappedDevice)
     // either vtable hot-patching or a game-by-game enable, default this off
     // so games that don't need the Present hook (i.e. all of them in
     // Stages 1-3 + 4b) keep working unmodified.
-    if (!gInfo.UseCOMWrapSwapChain)
+    if (!gInfo.UseCOMWrapSwapChain || UsesLegacyOutputPlugin())
     {
-        DDILog("wiz3D_WrapSwapChain: UseCOMWrapSwapChain=0 -- passing through unwrapped (game keeps real SC)\n");
+        DDILog("wiz3D_WrapSwapChain: passing through unwrapped (UseCOMWrapSwapChain=%d legacyPlugin=%d)\n",
+               (int)gInfo.UseCOMWrapSwapChain, (int)UsesLegacyOutputPlugin());
         return;
     }
 

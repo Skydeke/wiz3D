@@ -855,8 +855,10 @@ private:
     // only capture the bytes once the writes are done — i.e. at Unmap, BEFORE
     // we forward Unmap to the real context. So Map stashes the mapped pointer
     // plus the resource's byte size, and Unmap memcpy's that many bytes into
-    // a snapshot which the replay closure re-issues. Buffer-only for now;
-    // texture map replay would need pitch/slice metadata (deferred to 4b.6+).
+    // a snapshot which the replay closure re-issues. A shadow-backed CB stores
+    // its own cached pointer here; Unmap commits that to the real left buffer.
+    // Buffer-only for now; texture map replay would need pitch/slice metadata
+    // (deferred to 4b.6+).
     struct ActiveMap
     {
         ID3D11Resource* resource;       // game's pointer (Map keeps it pinned)

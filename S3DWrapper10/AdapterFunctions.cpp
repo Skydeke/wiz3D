@@ -5,6 +5,7 @@
 #include "D3DDeviceWrapper.h"
 #include "DeviceWrapperRegistry.h"
 #include "GlobalData.h"
+#include "..\Shared\OutputModeNames.h"   // ResolveOutputModeName (classic-plugin detection)
 #include <cstdarg>
 #include <cstdio>
 
@@ -48,6 +49,32 @@ void DDILog(const char* fmt, ...)
 	vfprintf(fp, fmt, ap);
 	va_end(ap);
 	fflush(fp);
+}
+
+// True when the user pinned the Nvidia3DOutput plugin. The COM-wrap has a
+// native implementation for it (per-eye page-flip + NVSTUSB emitter), so it
+// must not be treated as a DDI-only plugin.
+bool Nvidia3DOutputSelected()
+{
+	return _tcsicmp(gInfo.OutputMethodDll, _T("Nvidia3DOutput")) == 0;
+}
+
+// See AdapterFunctions.h for the rationale. A configured <OutputMethodDll>
+// whose name the unified table doesn't recognise is a classic D3D10DDI-based
+// OutputMethod plugin; those must run through the legacy DDI path.
+bool UsesLegacyOutputPlugin()
+{
+	if (gInfo.OutputMethodDll[0] == 0)
+		return false;   // no explicit plugin — numeric OutputMode picks a compositor mode
+
+	// Nvidia3DOutput is implemented natively on the COM-wrap path — don't
+	// defer it to the DDI path (see Nvidia3DOutputSelected).
+	if (Nvidia3DOutputSelected())
+		return false;
+
+	char name[64] = {};
+	WideCharToMultiByte(CP_UTF8, 0, gInfo.OutputMethodDll, -1, name, sizeof(name), NULL, NULL);
+	return wiz3d::ResolveOutputModeName(name) == wiz3d::OUTMODE_UNKNOWN;
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +779,7 @@ S3DWRAPPER10_API HRESULT WINAPI OpenAdapter10(D3D10DDIARG_OPENADAPTER* pOpenData
 	if (SUCCEEDED(hResult))
 	{
 		memcpy(&OriginalAdapterFuncs, pOpenData->pAdapterFuncs, sizeof D3D10DDI_ADAPTERFUNCS);
-		if (gInfo.UseCOMWrap)
+		if (gInfo.UseCOMWrap && !UsesLegacyOutputPlugin())
 		{
 			// Option B (Stage 2): leave the adapter-funcs table unmodified.
 			// Game's call chain runs through the d3d11.dll-proxy COM wrappers
@@ -762,6 +789,11 @@ S3DWRAPPER10_API HRESULT WINAPI OpenAdapter10(D3D10DDIARG_OPENADAPTER* pOpenData
 		}
 		else
 		{
+			// Either the user rolled back to the legacy path (UseCOMWrap=0)
+			// or a classic OutputMethod plugin is configured; install the DDI
+			// hooks so CreateDevice -> D3DDeviceWrapper::CreateOutput() loads it.
+			if (gInfo.UseCOMWrap)
+				DDILog("OpenAdapter10: classic output plugin selected -- installing DDI hooks (COM-wrap device bypass)\n");
 #define SET_FUNC(x) pOpenData->pAdapterFuncs->pfn##x = ##x;
 			SET_FUNC(CalcPrivateDeviceSize);
 			SET_FUNC(CreateDevice);
@@ -799,13 +831,15 @@ S3DWRAPPER10_API HRESULT WINAPI OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* pOpenDa
 	if (SUCCEEDED(hResult))
 	{
 		memcpy(&OriginalAdapterFuncs2, pOpenData->pAdapterFuncs_2, sizeof D3D10_2DDI_ADAPTERFUNCS);
-		if (gInfo.UseCOMWrap)
+		if (gInfo.UseCOMWrap && !UsesLegacyOutputPlugin())
 		{
 			// Option B (Stage 2): see OpenAdapter10's matching guard.
 			DDILog("OpenAdapter10_2: UseCOMWrap=1 -- SKIPPING DDI hook install\n");
 		}
 		else
 		{
+			if (gInfo.UseCOMWrap)
+				DDILog("OpenAdapter10_2: classic output plugin selected -- installing DDI hooks (COM-wrap device bypass)\n");
 #define SET_FUNC(x) pOpenData->pAdapterFuncs_2->pfn##x = ##x;
 			SET_FUNC(CalcPrivateDeviceSize);
 			SET_FUNC(CreateDevice);

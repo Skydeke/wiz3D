@@ -31,6 +31,15 @@ ID3D11Buffer* Buffer11Proxy::RightCopy(int variant)
     return m_realRightMoved;
 }
 
+void Buffer11Proxy::MakeMappedShadow(size_t byteWidth, const void* initialData)
+{
+    if (!byteWidth || byteWidth > kMaxShadowBytes) return;
+    m_shadow.assign(byteWidth, 0);
+    if (initialData) memcpy(m_shadow.data(), initialData, byteWidth);
+    m_mappedShadow = true;
+    ++m_writeSeq;
+}
+
 Buffer11Proxy::~Buffer11Proxy()
 {
     if (m_realRightMoved) { m_realRightMoved->Release(); m_realRightMoved = nullptr; }

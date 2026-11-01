@@ -6,6 +6,27 @@
 // CreateOutput, etc.).
 void DDILog(const char* fmt, ...);
 
+// True when the configured <OutputMethodDll> names a classic OutputMethod
+// plugin that the Option B COM-wrap compositor does NOT implement natively
+// (i.e. the name is absent from Shared/OutputModeNames.h — an iZ3D-era
+// hardware plugin such as CMOShutterOutput / ZalmanOutput, or any other
+// user-written plugin). Such a plugin only exposes the D3D10DDI-based
+// Output()/GetOutputCaps() interface on the D3DDeviceWrapper that the legacy
+// DDI path creates; the COM-wrap path never builds that wrapper, so the
+// plugin would never load. Callers use this to keep the legacy DDI path
+// enabled for those configs.
+//
+// Returns false when OutputMethodDll is empty (the numeric OutputMode drives
+// a compositor mode), names a mode the COM-wrap handles natively, or names
+// Nvidia3DOutput (which the COM-wrap implements natively — see below).
+bool UsesLegacyOutputPlugin();
+
+// True when <OutputMethodDll> selects Nvidia3DOutput. That plugin is served
+// natively by the COM-wrap (SwapChain11Proxy's per-eye page-flip + NVSTUSB
+// shared-memory emitter), so it is NOT deferred to the DDI path even though
+// its name is absent from the unified table.
+bool Nvidia3DOutputSelected();
+
 // Per-frame trace logger — writes to wiz3D_frame_trace.log when enabled via
 // gInfo.VerboseFrameTrace > 0 (counts how many frames to capture before
 // auto-disabling). Used to compare what the right-eye replay pass actually

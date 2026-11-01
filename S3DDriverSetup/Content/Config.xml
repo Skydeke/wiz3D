@@ -49,11 +49,21 @@
 		<!-- 12 == "Katanga"          Produces a shared wide-SBS DX11 texture for bo3b's Katanga external -->
 		<!--                          stereo viewer (standalone process). Launch Katanga separately before -->
 		<!--                          starting the wrapped game; it picks up the shared handle automatically. -->
-		<OutputMode Value="SRWeave"/>   <!-- or "1" / "9" / etc. -->
+		<!-- 13 == "Nvidia3DOutput"   Frame-sequential shutter glasses driven through the NVSTUSB -->
+		<!--                          shared-memory emitter (nvstereo3d host helper). Start the helper -->
+		<!--                          before the game. Also selectable via <OutputMethodDll>. -->
+		<OutputMode Value="SRWeave"/>   <!-- or "1" / "9" / "Nvidia3DOutput" / etc. -->
 		<!-- OutputMethodDll is the legacy iZ3D plugin DLL selector; left blank it's
 		     backfilled from the OutputMode above. Set a specific plugin filename
-		     here only to pin a legacy DX7-9 output DLL (SideBySideOutput, S3DOutput,
-		     any CMOShutter / Zalman / VR920 / Z800 / Lenovo hardware driver, etc). -->
+		     here to pin a legacy output DLL (SideBySideOutput, S3DOutput, any
+		     CMOShutter / Zalman / VR920 / Z800 / Lenovo hardware driver, or a
+		     user-written plugin such as Nvidia3DOutput). Custom / hardware plugins
+		     are loaded on every DirectX path: DX7-9 use the DDI plugin loader, and
+		     DX10-11 keep the legacy DDI path enabled instead of the COM-wrap
+		     compositor, so the plugin's Output() drives presentation. Exception:
+		     Nvidia3DOutput is implemented natively by the DX10-11 COM-wrap (per-eye
+		     page-flip + NVSTUSB shared-memory emitter) and does not need the DDI
+		     fallback. -->
 		<OutputMethodDll Value=""/>
 		<OutputSpanMode Value="0"/>
 		<!-- DisplayScalingMode Values: -->

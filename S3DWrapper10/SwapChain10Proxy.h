@@ -25,6 +25,8 @@ typedef D3DCOLORVALUE DXGI_RGBA;
 #include <d3d10.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include "..\Shared\NvstusbEmitter.h"  // Nvidia3DOutput native shutter emitter (shared-memory)
+#include "..\Shared\NvstusbMonitor.h"  // target-display publication for the emitter
 
 namespace wiz3d
 {
@@ -96,6 +98,28 @@ private:
     void    ReleaseComposite();
     void    DoComposite();
 
+    // Nvidia3DOutput native shutter mode (mirror of the DX11 path in
+    // SwapChain11Proxy): each Present blits one eye full-frame into the real
+    // BB and pushes the matching eye into the NVSTUSB shared-memory ring.
+    bool    Nvidia3DSelected() const;
+    bool    RunNvidia3DShutter();
+    // Push `right` into the ring (when enqueue is set) and blit that eye
+    // full-frame into the real BB (split out so Present can flip the paired
+    // eye too — frame-sequential double-present for 60 fps-capped games).
+    // With stereo off the same blit draws the mono left eye once, without
+    // opening the shutter.
+    bool    BlitNvidia3DShutterEye(bool right, bool enqueue = true);
+    void    ReleaseNvidia3DShutter();
+    // Frame-sequential shutter needs the display flipping at 2x the game rate.
+    // Picks the closest 120 Hz mode for the (fullscreen) swap chain and applies
+    // it via ResizeTarget/ResizeBuffers; updates `desc` in place. No-op on a
+    // windowed chain (it follows the compositor's refresh). Mirror of
+    // SwapChain11Proxy::ApplyShutterRefreshRate.
+    void    ApplyShutterRefreshRate(DXGI_SWAP_CHAIN_DESC& desc);
+    // Re-acquire the RTV on the CURRENT real back buffer (flip-model rotation
+    // makes a cached RTV stale between the two shutter flips -> tearing).
+    HRESULT RefreshRealBBRTV();
+
     IDXGISwapChain*  m_real;
     IDXGISwapChain1* m_real1;    // optional, owned, nullable
     Device10Proxy*   m_parent;
@@ -113,10 +137,19 @@ private:
 
     ID3D10VertexShader*       m_compositeVS;
     ID3D10PixelShader*        m_compositePS;
+    ID3D10PixelShader*        m_compositePS_Eye = nullptr;  // Nvidia3DOutput: single-eye full-frame blit
     ID3D10SamplerState*       m_compositeSampler;
     ID3D10RasterizerState*    m_compositeRaster;
     ID3D10BlendState*         m_compositeBlend;
     ID3D10DepthStencilState*  m_compositeDepthStencil;
+
+    // Nvidia3DOutput native shutter state (same NVSTUSB ring protocol as the
+    // DX9 plugin / the DX11 COM-wrap path).
+    Nvstusb::Emitter          m_nvstusb;
+    Nvstusb::MonitorPublish   m_nvstusbMonitor;
+    bool                      m_nvstusbInited     = false;
+    bool                      m_nvstusbEyeRight   = false;  // first eye of the current frame
+    bool                      m_nvstusbActiveFrame = false;  // shutter ran for this Present
 };
 
 } // namespace wiz3d

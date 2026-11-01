@@ -22,6 +22,7 @@
 namespace wiz3d { void MaybeReloadProfileBetweenFrames(); }
 #include <Shlobj.h>
 #include <d3dcompiler.h>
+#include <cstdlib>                   // getenv (shutter refresh kill-switch)
 #include "SR.hpp"                    // Simulated Reality weave (delay-loaded runtime)
 #include "..\Shared\DpiAwareness.h"  // SR-service DPI-unaware resize fix
 #include "..\Shared\PanelNativeSize.h"  // LeiaSR Displays runtime + OS monitor fallback
@@ -97,6 +98,7 @@ SwapChain11Proxy::~SwapChain11Proxy()
     ReleaseSRWeave(true);
     ReleaseKatanga();
     ReleaseNV3DGlasses();
+    ReleaseNvidia3DShutter();
     ReleaseStereoBackBuffer();
     ReleaseComposite();
     if (m_real4)  { m_real4->Release();  m_real4  = nullptr; }
@@ -292,7 +294,108 @@ float4 PSMain_Checkerboard(VSOut input) : SV_Target {
     bool white = ((uint(input.pos.x) + uint(input.pos.y)) & 1u) != 0u;
     return white ? cR : cL;
 }
+
+// Nvidia3DOutput native shutter mode: blit ONE eye full-frame. The caller
+// binds the chosen eye's SRV at t0 (t1 is unused). The two eyes alternate
+// every Present, which is what the glasses see as frame-sequential.
+float4 PSMain_Eye(VSOut input) : SV_Target {
+    return leftTex.Sample(samp, input.uv);
+}
 )";
+
+// Pick the closest 120 Hz mode for the swap chain's output and apply it.
+// Mirrors D3DDeviceWrapper::FindShutterClosestMatchingMode (the DDI path's
+// swap-chain-creation hook), which the COM-wrap can miss for the one-call
+// D3D11CreateDeviceAndSwapChain entry. Windowed/borderless chains follow the
+// compositor's refresh and can't be changed here.
+void SwapChain11Proxy::ApplyShutterRefreshRate(DXGI_SWAP_CHAIN_DESC& desc)
+{
+    // Diagnostic kill-switch (WIZ3D_NO_SHUTTER_REFRESH=1).
+    static const int s_disable = getenv("WIZ3D_NO_SHUTTER_REFRESH") ? 1 : 0;
+    if (s_disable) return;
+    if (!m_real || !m_parent) return;
+    if (desc.Windowed)
+    {
+        // A windowed/borderless chain follows the compositor's refresh; the
+        // only way to get 120 Hz there is a 120 Hz desktop mode.
+        DDILog("SwapChain11Proxy::ApplyShutterRefreshRate: windowed chain -- leaving refresh to the compositor (set the desktop to 120 Hz if the shutter tears)\n");
+        return;
+    }
+
+    ID3D11Device* dev = m_parent->GetReal();
+    if (!dev) return;
+    IDXGIDevice* dxgiDev = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev)
+        return;
+
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIOutput*  output  = nullptr;
+    if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter)
+        adapter->EnumOutputs(0, &output);
+    if (adapter) adapter->Release();
+    dxgiDev->Release();
+    if (!output) return;
+
+    DXGI_MODE_DESC want = desc.BufferDesc;
+    want.RefreshRate.Numerator   = 120;
+    want.RefreshRate.Denominator = 1;
+    want.ScanlineOrdering        = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+
+    DXGI_MODE_DESC closest = {};
+    HRESULT hr = output->FindClosestMatchingMode(&want, &closest, nullptr);
+    output->Release();
+    if (FAILED(hr)) return;
+
+    const bool sameRate =
+        closest.RefreshRate.Numerator   == desc.BufferDesc.RefreshRate.Numerator &&
+        closest.RefreshRate.Denominator == desc.BufferDesc.RefreshRate.Denominator;
+    if (sameRate)
+    {
+        DDILog("SwapChain11Proxy::ApplyShutterRefreshRate: already %u/%u Hz (wanted ~120)\n",
+               desc.BufferDesc.RefreshRate.Numerator, desc.BufferDesc.RefreshRate.Denominator);
+        return;
+    }
+
+    DDILog("SwapChain11Proxy::ApplyShutterRefreshRate: ResizeTarget %ux%u %u/%u Hz -> %ux%u %u/%u Hz\n",
+           desc.BufferDesc.Width, desc.BufferDesc.Height,
+           desc.BufferDesc.RefreshRate.Numerator, desc.BufferDesc.RefreshRate.Denominator,
+           closest.Width, closest.Height,
+           closest.RefreshRate.Numerator, closest.RefreshRate.Denominator);
+    if (SUCCEEDED(m_real->ResizeTarget(&closest)))
+    {
+        // A fullscreen mode change only takes effect after a ResizeBuffers.
+        HRESULT rb = m_real->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, desc.Flags);
+        if (SUCCEEDED(rb))
+            m_real->GetDesc(&desc);   // refresh the desc for the new mode
+        else
+            DDILog("SwapChain11Proxy::ApplyShutterRefreshRate: ResizeBuffers hr=0x%08lX\n", rb);
+    }
+}
+
+HRESULT SwapChain11Proxy::RefreshRealBBRTV()
+{
+    if (!m_real || !m_parent) return E_FAIL;
+    // Only a flip-model chain rotates its back buffers on Present. A bitblt
+    // chain's buffer 0 is stable, so skip the per-frame RTV churn entirely
+    // (GetBuffer + CreateRenderTargetView every frame is measurable on DXVK).
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    if (FAILED(m_real->GetDesc(&sd))) return E_FAIL;
+    if (sd.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+        sd.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
+        return S_OK;
+    ID3D11Device* dev = m_parent->GetReal();
+    if (!dev) return E_FAIL;
+    ID3D11Texture2D* bb = nullptr;
+    HRESULT hr = m_real->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb));
+    if (FAILED(hr) || !bb) return hr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    hr = dev->CreateRenderTargetView(bb, nullptr, &rtv);
+    bb->Release();
+    if (FAILED(hr)) return hr;
+    if (m_realBBRTV) m_realBBRTV->Release();
+    m_realBBRTV = rtv;
+    return S_OK;
+}
 
 HRESULT SwapChain11Proxy::EnsureStereoBackBuffer()
 {
@@ -307,6 +410,12 @@ HRESULT SwapChain11Proxy::EnsureStereoBackBuffer()
     DXGI_SWAP_CHAIN_DESC desc = {};
     HRESULT hr = m_real->GetDesc(&desc);
     if (FAILED(hr)) return hr;
+
+    // Frame-sequential shutter: switch the display to 120 Hz before we build
+    // the stereo BBs, so the double-present's two flips land on consecutive
+    // vblanks (otherwise they tear / land in one scanout). May update `desc`.
+    if (Nvidia3DSelected())
+        ApplyShutterRefreshRate(desc);
 
     m_bbWidth  = desc.BufferDesc.Width;
     m_bbHeight = desc.BufferDesc.Height;
@@ -597,6 +706,7 @@ HRESULT SwapChain11Proxy::EnsureComposite()
     if (m_compositeVS && m_compositePS_SBS && m_compositePS_TB &&
         m_compositePS_Anaglyph && m_compositePS_RowInterleaved &&
         m_compositePS_ColInterleaved && m_compositePS_Checkerboard &&
+        m_compositePS_Eye &&
         m_compositeSampler && m_compositeSamplerPoint) return S_OK;
     if (!m_parent) return E_FAIL;
     ID3D11Device* dev = m_parent->GetReal();
@@ -634,6 +744,8 @@ HRESULT SwapChain11Proxy::EnsureComposite()
     hr = CompileCompositePS(dev, "PSMain_ColumnInterleaved", &m_compositePS_ColInterleaved);
     if (FAILED(hr)) { ReleaseComposite(); return hr; }
     hr = CompileCompositePS(dev, "PSMain_Checkerboard",      &m_compositePS_Checkerboard);
+    if (FAILED(hr)) { ReleaseComposite(); return hr; }
+    hr = CompileCompositePS(dev, "PSMain_Eye",               &m_compositePS_Eye);
     if (FAILED(hr)) { ReleaseComposite(); return hr; }
 
     D3D11_SAMPLER_DESC sd = {};
@@ -688,6 +800,7 @@ void SwapChain11Proxy::ReleaseComposite()
     if (m_compositeRaster)       { m_compositeRaster->Release();       m_compositeRaster       = nullptr; }
     if (m_compositeSamplerPoint)      { m_compositeSamplerPoint->Release();      m_compositeSamplerPoint      = nullptr; }
     if (m_compositeSampler)           { m_compositeSampler->Release();           m_compositeSampler           = nullptr; }
+    if (m_compositePS_Eye)            { m_compositePS_Eye->Release();            m_compositePS_Eye            = nullptr; }
     if (m_compositePS_Checkerboard)   { m_compositePS_Checkerboard->Release();   m_compositePS_Checkerboard   = nullptr; }
     if (m_compositePS_ColInterleaved) { m_compositePS_ColInterleaved->Release(); m_compositePS_ColInterleaved = nullptr; }
     if (m_compositePS_RowInterleaved){ m_compositePS_RowInterleaved->Release();m_compositePS_RowInterleaved= nullptr; }
@@ -790,37 +903,33 @@ void SwapChain11Proxy::DoComposite()
     // below so the user still sees Half-SBS on their screen (sensible fallback).
     const bool katangaHandled = (mode == OM_KATANGA && RunKatanga(ctx));
     const bool nv3dHandled    = (!katangaHandled && mode == OM_3DVISION_GLASSES && RunNV3DGlasses(ctx));
-    if (!katangaHandled && !nv3dHandled && !(mode == OM_SR_WEAVE && RunSRWeave(ctx)))
-        DrawCompositePass(ctx, m_realBBRTV, m_realBBW, m_realBBH, mode);
-    // OSD overlay (status / FPS / hotkey help) drawn after the stereo
-    // composite but before we restore the game's context state. Lazy-
-    // init the renderer on first visible-content frame; failures stick
-    // so we never retry on later frames.
-    if (!m_osd) m_osd = new OSDRenderer();
-    if (m_osd && m_osd->Init(m_parent->GetReal()))
+    // Native Nvidia3DOutput shutter (pinned via <OutputMethodDll>): per-eye
+    // page-flip into the real BB + NVSTUSB shared-memory emitter. Selected by
+    // the plugin name, independent of the numeric OutputMode. With stereo off
+    // the game only fills the left eye, so a shutter would alternate it with a
+    // stale right eye (and PresentFrame would flip it twice). Draw that eye
+    // once, full-frame, and let Present run a normal single-flip frame.
+    bool nvstusbHandled = false;
+    if (!katangaHandled && !nv3dHandled && Nvidia3DSelected())
     {
-        m_osd->TickFrame();
-        m_osd->Render(ctx, m_realBBRTV, m_realBBW, m_realBBH);
-    }
-    // Laser-sight crosshair overlay. Gated by gInfo.Input.LaserSightEnable
-    // internally; the renderer no-ops when off. Drawn AFTER the OSD so
-    // the crosshair is on top of any help overlay.
-    // 0.4.1: the ShiftFinder's measured per-eye pixel shift drives the
-    // crosshair into stereo-depth alignment. 0 when the correlator hasn't
-    // converged yet (first few frames or after a preset change) falls back
-    // to the legacy static-position layout.
-    if (!m_laser) m_laser = new LaserSightRenderer();
-    if (m_laser && m_laser->Init(m_parent->GetReal()))
-    {
-        int shiftPx = 0;
-        if (m_shiftFinder.IsInitializedSuccessfully() &&
-            m_shiftFinder.IsCalculationComplete() &&
-            m_shiftFinder.IsCurrentShiftValid())
+        if (gInfo.Input.StereoActive)
+            nvstusbHandled = RunNvidia3DShutter(ctx);
+        else
         {
-            shiftPx = m_shiftFinder.GetCurrentShift();
+            RefreshRealBBRTV();
+            nvstusbHandled = BlitNvidia3DShutterEye(ctx, false, false);
         }
-        m_laser->Render(ctx, m_realBBRTV, m_realBBW, m_realBBH, shiftPx);
     }
+    if (!katangaHandled && !nv3dHandled && !nvstusbHandled && !(mode == OM_SR_WEAVE && RunSRWeave(ctx)))
+        DrawCompositePass(ctx, m_realBBRTV, m_realBBW, m_realBBH, mode);
+    // OSD + laser-sight overlays, drawn after the stereo composite but before
+    // we restore the game's context state. TickOverlays advances the OSD fade
+    // once per frame; DrawOverlays stamps it onto the current eye. The shutter
+    // double-present re-stamps it onto the paired eye (PresentFrame), so the
+    // overlay shows on both eyes instead of being overwritten on the second
+    // flip.
+    TickOverlays();
+    DrawOverlays(ctx);
     if (gameState)
     {
         ctx->ClearState();   // our state holds no back-buffer view across a ResizeBuffers
@@ -966,6 +1075,47 @@ void SwapChain11Proxy::DrawCompositePass(ID3D11DeviceContext* ctx,
     // Unbind our SRVs so the game's next OMSetRenderTargets binding the
     // wrapped BB-RTV doesn't trip a D3D11 read/write hazard warning.
     ctx->PSSetShaderResources(0, 2, nullSRVs);
+}
+
+// Advance the OSD animation once per game frame. Separate from DrawOverlays
+// so the shutter double-present can stamp the (static within a frame) overlay
+// onto both eyes without ticking the fade twice.
+void SwapChain11Proxy::TickOverlays()
+{
+    if (!m_parent) return;
+    if (!m_osd) m_osd = new OSDRenderer();
+    if (m_osd && m_osd->Init(m_parent->GetReal()))
+        m_osd->TickFrame();
+}
+
+// Draw the OSD + laser-sight overlays onto the real BB. Idempotent — called
+// once per eye in the shutter path.
+void SwapChain11Proxy::DrawOverlays(ID3D11DeviceContext* ctx)
+{
+    if (!ctx || !m_realBBRTV || !m_parent) return;
+
+    // OSD overlay (status / FPS / hotkey help). Lazy-init the renderer on
+    // first visible-content frame; failures stick so we never retry.
+    if (!m_osd) m_osd = new OSDRenderer();
+    if (m_osd && m_osd->Init(m_parent->GetReal()))
+        m_osd->Render(ctx, m_realBBRTV, m_realBBW, m_realBBH);
+
+    // Laser-sight crosshair overlay. Gated by gInfo.Input.LaserSightEnable
+    // internally; the renderer no-ops when off. Drawn AFTER the OSD so the
+    // crosshair is on top of any help overlay. The ShiftFinder's measured
+    // per-eye pixel shift drives the crosshair into stereo-depth alignment.
+    if (!m_laser) m_laser = new LaserSightRenderer();
+    if (m_laser && m_laser->Init(m_parent->GetReal()))
+    {
+        int shiftPx = 0;
+        if (m_shiftFinder.IsInitializedSuccessfully() &&
+            m_shiftFinder.IsCalculationComplete() &&
+            m_shiftFinder.IsCurrentShiftValid())
+        {
+            shiftPx = m_shiftFinder.GetCurrentShift();
+        }
+        m_laser->Render(ctx, m_realBBRTV, m_realBBW, m_realBBH, shiftPx);
+    }
 }
 
 // Same config key the DX9 wrapper uses to pick its output plugin.
@@ -1286,6 +1436,153 @@ bool SwapChain11Proxy::RunNV3DGlasses(ID3D11DeviceContext* ctx)
 void SwapChain11Proxy::ReleaseNV3DGlasses()
 {
     m_NV3D.Shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Nvidia3DOutput native shutter mode (COM-wrap).
+//
+// The classic Nvidia3DOutput plugin drives a 3D Vision emitter through the
+// NVSTUSB shared-memory ring, one eye per Present. The COM-wrap has both eyes
+// as separate textures (m_leftSRV / m_rightSRV) and controls the real BB, so
+// it can implement the same frame-sequential output natively: each Present
+// blits ONE eye full-frame into the real BB and pushes the matching eye into
+// the ring. The eye alternates every Present; PresentFrame() forces
+// SyncInterval=1 so the two eyes land on consecutive vblanks. The Linux host
+// helper (nvstereo3d) anchors the emitter to the display's vblank clock.
+// ---------------------------------------------------------------------------
+bool SwapChain11Proxy::Nvidia3DSelected() const
+{
+    return Nvidia3DOutputSelected();
+}
+
+bool SwapChain11Proxy::RunNvidia3DShutter(ID3D11DeviceContext* ctx)
+{
+    if (m_nvstusbFailed) return false;
+    // Stereo off: only the left eye is rendered. DoComposite draws it mono.
+    if (!gInfo.Input.StereoActive) return false;
+    if (!ctx || !m_realBBRTV || !m_leftSRV || !m_rightSRV) return false;
+    if (!m_compositePS_Eye) return false;   // EnsureComposite ran in DoComposite
+
+    // One-time map of the shared region (OPEN_ALWAYS creates it even if the
+    // host helper isn't running yet; EnqueueSwap just returns false until the
+    // helper starts draining).
+    if (!m_nvstusbInited)
+    {
+        m_nvstusb.Init();
+        m_nvstusbInited = true;
+    }
+
+    // Frame-sequential double-present: each game frame shows BOTH eyes, so the
+    // starting eye is FIXED (static <SwapEyes> XOR the host's runtime
+    // FLAG_INVERT_EYES). PresentFrame flips this eye, then the opposite one.
+    // Toggling per frame would show one eye twice at the frame boundary.
+    bool right = false;
+    if (gInfo.Input.SwapEyes)          right = !right;
+    if (m_nvstusb.ShouldInvertEyes())  right = !right;
+    m_nvstusbEyeRight = right;
+
+    // Flip-model swap chains rotate the back buffer each Present; point at the
+    // current one before drawing this frame's first eye.
+    RefreshRealBBRTV();
+
+    if (!BlitNvidia3DShutterEye(ctx, right)) return false;
+    m_nvstusbActiveFrame = true;
+
+    static bool s_nvstusbModeLogged = false;
+    if (!s_nvstusbModeLogged)
+    {
+        s_nvstusbModeLogged = true;
+        DWORD hz = 0;
+        DEVMODEA dm = {};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm))
+            hz = dm.dmDisplayFrequency;
+        DDILog("SwapChain11Proxy::RunNvidia3DShutter: frame-sequential double-present active (display=%lu Hz; needs >=120 for 60 Hz/eye)\n",
+               (unsigned long)hz);
+    }
+
+    // Publish the target display's EDID base so the host re-anchors its vblank
+    // clock when the window moves across heads (no-op while it stays).
+    {
+        RECT dest = {};
+        DXGI_SWAP_CHAIN_DESC sd = {};
+        if (m_real && SUCCEEDED(m_real->GetDesc(&sd)) && sd.OutputWindow)
+        {
+            RECT client = {};
+            if (GetClientRect(sd.OutputWindow, &client))
+            {
+                POINT origin = { client.left, client.top };
+                ClientToScreen(sd.OutputWindow, &origin);
+                dest.left   = origin.x;
+                dest.top    = origin.y;
+                dest.right  = origin.x + (client.right  - client.left);
+                dest.bottom = origin.y + (client.bottom - client.top);
+            }
+        }
+        m_nvstusbMonitor.Refresh(&dest, &m_nvstusb);
+    }
+    return true;
+}
+
+bool SwapChain11Proxy::BlitNvidia3DShutterEye(ID3D11DeviceContext* ctx, bool right, bool enqueue)
+{
+    if (!ctx || !m_realBBRTV || !m_leftSRV) return false;
+    if (right && !m_rightSRV) return false;
+    if (!m_compositePS_Eye) return false;
+
+    // Open the shutter for the eye about to hit the screen. Stereo-off mono
+    // frames pass enqueue=false: there is no second eye to open for.
+    const bool queued = enqueue && m_nvstusb.EnqueueSwap(right);
+
+    static int s_nvstusbLogN = 0;
+    if (s_nvstusbLogN++ < 4)
+        DDILog("SwapChain11Proxy::BlitNvidia3DShutterEye: eye=%s queued=%d\n",
+               right ? "R" : "L", (int)queued);
+
+    // Blit the chosen eye full-frame into the real back buffer. Same pipeline
+    // setup as DrawCompositePass, but a single SRV at t0 and the Eye PS.
+    ID3D11ShaderResourceView* nullSRVs[2] = { nullptr, nullptr };
+    ctx->PSSetShaderResources(0, 2, nullSRVs);
+
+    ctx->OMSetRenderTargets(1, &m_realBBRTV, nullptr);
+    D3D11_VIEWPORT vp = {};
+    vp.Width    = (float)m_realBBW;
+    vp.Height   = (float)m_realBBH;
+    vp.MinDepth = 0.f;
+    vp.MaxDepth = 1.f;
+    ctx->RSSetViewports(1, &vp);
+    ctx->RSSetState(m_compositeRaster);
+
+    const FLOAT blendFactor[4] = { 1.f, 1.f, 1.f, 1.f };
+    ctx->OMSetBlendState(m_compositeBlend, blendFactor, 0xFFFFFFFF);
+    ctx->OMSetDepthStencilState(m_compositeDepthStencil, 0);
+
+    ID3D11ShaderResourceView* eye = right ? m_rightSRV : m_leftSRV;
+    ctx->PSSetShaderResources(0, 1, &eye);
+    ctx->PSSetSamplers(0, 1, &m_compositeSampler);
+
+    ctx->VSSetShader(m_compositeVS, nullptr, 0);
+    ctx->PSSetShader(m_compositePS_Eye, nullptr, 0);
+    ctx->GSSetShader(nullptr, nullptr, 0);
+    ctx->HSSetShader(nullptr, nullptr, 0);
+    ctx->DSSetShader(nullptr, nullptr, 0);
+
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetVertexBuffers(0, 0, nullptr, nullptr, nullptr);
+    ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+
+    ctx->Draw(3, 0);
+
+    // Unbind our SRVs so the game's next OMSetRenderTargets binding the
+    // wrapped BB-RTV doesn't trip a D3D11 read/write hazard warning.
+    ctx->PSSetShaderResources(0, 2, nullSRVs);
+    return true;
+}
+
+void SwapChain11Proxy::ReleaseNvidia3DShutter()
+{
+    m_nvstusb.Shutdown();
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain11Proxy::GetBuffer(UINT Buffer, REFIID riid, void** ppSurface)
@@ -1732,6 +2029,7 @@ HRESULT SwapChain11Proxy::PresentFrame(bool present1, UINT SyncInterval, UINT Fl
     const bool timed = gInfo.CollectDebugInformation;
     LARGE_INTEGER t0 = {}, t1 = {}, t2 = {};
     if (timed) QueryPerformanceCounter(&t0);
+    m_nvstusbActiveFrame = false;   // set by RunNvidia3DShutter if the shutter ran
     OnPresentBoundaryPre();
     const unsigned behind = timed ? GpuFramesBehind() : 0;
     if (timed) QueryPerformanceCounter(&t1);
@@ -1739,6 +2037,13 @@ HRESULT SwapChain11Proxy::PresentFrame(bool present1, UINT SyncInterval, UINT Fl
     // SyncInterval=0 at Present time (parity with DX9's forced-VSync-off
     // behaviour). Game's own VSync preference is overridden.
     if (gInfo.ForceVSyncOff) SyncInterval = 0;
+    // Nvidia3DOutput shutter: force vsync so each eye-Present blocks to its
+    // own vblank boundary (parity with the DX9/DX10 plugins'
+    // ModifyPresentParameters INTERVAL_ONE). Without it both eyes of a pair
+    // can complete back-to-back mid-slot and the on-screen L/R cadence
+    // dissolves into coalesced pairs. Stereo off is one mono flip per frame:
+    // keep the game's own vsync choice.
+    else if (Nvidia3DSelected() && gInfo.Input.StereoActive) SyncInterval = 1;
     // Cursor clip in fullscreen -- parity with DX9's CBaseSwapChain::CheckSecondWindowPosition
     // (BaseSwapChain.cpp:1042-1063). Keeps the OS pointer inside the game window so a
     // raw-input or mouse-look title doesn't lose focus to a stray cross-monitor nudge.
@@ -1768,8 +2073,72 @@ HRESULT SwapChain11Proxy::PresentFrame(bool present1, UINT SyncInterval, UINT Fl
             }
         }
     }
-    HRESULT hr = present1 ? (m_real1 ? m_real1->Present1(SyncInterval, Flags, pParams) : E_NOINTERFACE)
-                          : m_real->Present(SyncInterval, Flags);
+    HRESULT hr;
+    if (Nvidia3DSelected())
+    {
+        // Nvidia3DOutput shutter forces SyncInterval>=1. DXGI forbids combining
+        // that with DXGI_PRESENT_ALLOW_TEARING (a game running vsync-off sets
+        // it) — the invalid combo tears. DO_NOT_WAIT with a blocking interval
+        // makes Present return DXGI_ERROR_WAS_STILL_DRAWING, which a retrying
+        // game spins on (a frame-rate cliff). And the game's dirty rects
+        // (Present1) would leave the region we re-composited for the other eye
+        // stale. So: full-buffer present, both flags stripped.
+        const UINT cleanFlags = Flags & ~(DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT);
+        hr = m_real->Present(SyncInterval, cleanFlags);
+    }
+    else
+    {
+        hr = present1 ? (m_real1 ? m_real1->Present1(SyncInterval, Flags, pParams) : E_NOINTERFACE)
+                      : m_real->Present(SyncInterval, Flags);
+    }
+    // Nvidia3DOutput frame-sequential: the first flip showed m_nvstusbEyeRight;
+    // blit and flip the paired eye so both eyes land on consecutive vblanks.
+    // A 60 fps-capped game (e.g. Nier:Automata) would otherwise only reach
+    // 30 Hz/eye. Skipped when vsync is force-disabled (the pair would coalesce).
+    // Diagnostic escape hatch: WIZ3D_NVSTUSB_SINGLE_PRESENT=1 falls back to one
+    // eye per game frame (30 Hz/eye on a 60 fps cap) to isolate double-present
+    // cost from game/DXVK cost when diagnosing frame drops.
+    static const int s_nvstusbSinglePresent = getenv("WIZ3D_NVSTUSB_SINGLE_PRESENT") ? 1 : 0;
+    if (m_nvstusbActiveFrame && gInfo.Input.StereoActive && !gInfo.ForceVSyncOff && !s_nvstusbSinglePresent && m_parent && SUCCEEDED(hr))
+    {
+        ID3D11DeviceContext* ctx2 = nullptr;
+        m_parent->GetReal()->GetImmediateContext(&ctx2);
+        if (ctx2)
+        {
+            // Run the paired-eye blit in the composite's own context state so
+            // the game's tracked state is left untouched (same as DoComposite).
+            ID3D11DeviceContext1* ctx1 = nullptr;
+            ID3DDeviceContextState* gameState = nullptr;
+            bool swapped = false;
+            if (EnsureCompositeState() &&
+                SUCCEEDED(ctx2->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                               reinterpret_cast<void**>(&ctx1))) && ctx1)
+            {
+                ctx1->SwapDeviceContextState(m_compositeState, &gameState);
+                swapped = true;
+            }
+            // The first Present may have rotated the flip-model back buffer;
+            // re-point at the current one so the paired eye doesn't land in a
+            // buffer that's being scanned out.
+            RefreshRealBBRTV();
+            if (BlitNvidia3DShutterEye(ctx2, !m_nvstusbEyeRight))
+            {
+                // Stamp the overlays onto the paired eye too — the blit above
+                // overwrote the ones DoComposite drew on the first eye.
+                DrawOverlays(ctx2);
+                HRESULT hr2 = m_real->Present(SyncInterval, 0);
+                if (FAILED(hr2)) hr = hr2;
+            }
+            if (swapped)
+            {
+                ctx2->ClearState();
+                ctx1->SwapDeviceContextState(gameState, nullptr);
+                gameState->Release();
+            }
+            if (ctx1) ctx1->Release();
+            ctx2->Release();
+        }
+    }
     if (timed)
     {
         QueryPerformanceCounter(&t2);
