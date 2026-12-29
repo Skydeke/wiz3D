@@ -12,6 +12,7 @@
 #include "StdAfx.h"
 #include <Shlobj.h>
 #include <iomanip>
+#include <MMSystem.h>       // timeBeginPeriod for the simple-shutter pacer
 #include "BaseStereoRenderer.h"
 #include "BaseSwapChain.h"
 #include "ShaderHunter9.h"
@@ -108,6 +109,14 @@ CBaseSwapChain::CBaseSwapChain(CMonoRenderer* pDirect3DDevice9, UINT index)
 	m_pDirtyRegion = NULL;
 	m_dwFlags = 0;
 	m_CurrentGap = 0;
+	m_simplePaceInit = false;
+	m_simplePaceEnabled = false;
+	m_simplePaceActive = false;
+	m_simplePaceFastCount = 0;
+	m_simplePaceSlowCount = 0;
+	m_simplePaceFreq.QuadPart = 0;
+	m_simplePacePeriod.QuadPart = 0;
+	m_simplePaceNext.QuadPart = 0;
 
 	m_pBasePresenterData = 0;
 	m_pPresenterData = 0;
@@ -1437,6 +1446,118 @@ HRESULT CBaseSwapChain::CallPresent()
 	return hPresent;
 }
 
+// Simple-shutter vblank pacer (see the header comment). Simple shutter is the
+// only shutter mode without a presenter thread, so nothing else paces the two
+// eye presents. Fullscreen chains are left alone -- there INTERVAL_ONE blocks
+// each Present to a vblank and an extra sleep would halve the frame rate.
+void CBaseSwapChain::SimpleShutterPace()
+{
+	// Diagnostic kill-switch (mirrors WIZ3D_NO_VSYNC_FORCE in the output
+	// plugin): leave the cadence alone to isolate pacer interactions under
+	// Wine/DXVK.
+	static const int s_disable = getenv("WIZ3D_NO_SIMPLE_PACER") ? 1 : 0;
+	if (s_disable)
+		return;
+
+	if (!m_simplePaceInit)
+	{
+		m_simplePaceInit = true;
+		// Simple shutter never creates the presenter thread, and that thread is
+		// the only place timeBeginPeriod(1) is normally set; without it Sleep(1)
+		// would sleep in ~15 ms quanta and overshoot every target.
+		timeBeginPeriod(1);
+		QueryPerformanceFrequency(&m_simplePaceFreq);
+
+		// Only windowed chains need software pacing.
+		m_simplePaceEnabled = m_PresentationParameters[0].Windowed != 0;
+
+		D3DDISPLAYMODE mode = {};
+		HRESULT hr = GetBaseDevice()->m_pDirect3D->GetAdapterDisplayMode(
+			GetBaseDevice()->m_nAdapter[0], &mode);
+		UINT refresh = (SUCCEEDED(hr) && mode.RefreshRate > 1) ? mode.RefreshRate : 60;
+		m_simplePacePeriod.QuadPart = m_simplePaceFreq.QuadPart / refresh;
+		m_simplePaceNext.QuadPart = 0;
+
+		D9Log("SwapChain: simple-shutter pacer %s (present period %.2f ms)\n",
+			m_simplePaceEnabled ? "armed" : "off (fullscreen)",
+			1000.0 * m_simplePacePeriod.QuadPart / m_simplePaceFreq.QuadPart);
+	}
+	if (!m_simplePaceEnabled || m_simplePacePeriod.QuadPart <= 0)
+		return;
+
+	// Prefer pinning to the real display vblank when the output method owns a
+	// display-clock anchor (the Nvidia3D shutter's host helper publishes one).
+	// An anchored wait is phase-correct, so it pre-empts the free-running timer
+	// and its adaptive engage logic entirely; the free-running path below is
+	// only for when no helper is running to anchor against.
+	if (GetBaseDevice()->m_pOutputMethod &&
+		GetBaseDevice()->m_pOutputMethod->WaitForDisplayVBlank())
+		return;
+
+	if (!m_simplePaceActive)
+		return;
+
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	// First present after engaging, or we fell more than a whole refresh behind
+	// (level load, device reset): re-anchor instead of trying to catch up.
+	if (m_simplePaceNext.QuadPart == 0 ||
+		now.QuadPart > m_simplePaceNext.QuadPart + m_simplePacePeriod.QuadPart)
+	{
+		m_simplePaceNext = now;
+	}
+
+	while (true)
+	{
+		QueryPerformanceCounter(&now);
+		LONGLONG remain = m_simplePaceNext.QuadPart - now.QuadPart;
+		if (remain <= 0)
+			break;
+		// Sleep(1) for the bulk, then yield-spin the last couple of ms so the
+		// present lands close to the boundary without a full timer quantum.
+		if (1000.0 * remain / m_simplePaceFreq.QuadPart > 2.0)
+			Sleep(1);
+		else
+			Sleep(0);
+	}
+	m_simplePaceNext.QuadPart += m_simplePacePeriod.QuadPart;
+}
+
+// Feed each eye Present's duration back to the pacer. A Present that returns in
+// well under a quarter refresh is not blocking on vsync -- the exact condition
+// that lets the two eyes coalesce -- so after a few consecutive fast samples
+// the pacer engages. Conversely, a Present that blocks for more than half a
+// refresh means the driver/compositor is already pacing, so the pacer backs off
+// instead of stacking a second wait on top and halving the frame rate.
+void CBaseSwapChain::SimpleShutterPaceObserve(LONGLONG presentTicks)
+{
+	if (!m_simplePaceInit || !m_simplePaceEnabled || m_simplePacePeriod.QuadPart <= 0)
+		return;
+
+	if (presentTicks * 4 < m_simplePacePeriod.QuadPart)
+	{
+		if (m_simplePaceFastCount < 4) ++m_simplePaceFastCount;
+		m_simplePaceSlowCount = 0;
+	}
+	else if (presentTicks * 2 > m_simplePacePeriod.QuadPart)
+	{
+		if (m_simplePaceSlowCount < 4) ++m_simplePaceSlowCount;
+		m_simplePaceFastCount = 0;
+	}
+
+	if (!m_simplePaceActive && m_simplePaceFastCount >= 3)
+	{
+		m_simplePaceActive = true;
+		m_simplePaceNext.QuadPart = 0;
+		D9Log("SwapChain: simple-shutter pacer engaged (Present not blocking on vsync)\n");
+	}
+	else if (m_simplePaceActive && m_simplePaceSlowCount >= 3)
+	{
+		m_simplePaceActive = false;
+		D9Log("SwapChain: simple-shutter pacer disengaged (Present is blocking on vsync)\n");
+	}
+}
+
 HRESULT CBaseSwapChain::Compose()
 {
 	INSIDE;
@@ -1528,12 +1649,34 @@ HRESULT CBaseSwapChain::PresentData( )
 			if (GetBaseDevice()->m_pPresenter)
 				pHistory = GetBaseDevice()->m_pPresenter->m_pPresentHistory;
 			if (pHistory) pHistory->AfterSleep();
+			// Wait for this eye's slot *before* writing the presenter back
+			// buffer. Present returns while the just-presented frame is still
+			// being scanned out / latched, so the old ordering -- writing the
+			// second eye immediately after the first present -- overwrote the
+			// buffer mid-scan and tore. A full slot of slack (8.33 ms at 120 Hz)
+			// lets the compositor take the frame before the buffer is reused.
+			SimpleShutterPace();
 			NSCALL(GetBaseDevice()->m_pOutputMethod->Output(true, this, NULL));
 			if (pHistory) pHistory->BeforePresent();
-			NSCALL(hrPresent = CallPresent());
+			{
+				LARGE_INTEGER t0, t1;
+				QueryPerformanceCounter(&t0);
+				NSCALL(hrPresent = CallPresent());
+				QueryPerformanceCounter(&t1);
+				SimpleShutterPaceObserve(t1.QuadPart - t0.QuadPart);
+			}
 			GetBaseDevice()->m_pOutputMethod->AfterPresent(true);
+			// Right eye, next slot: the left frame has now had a full refresh to
+			// be consumed before the back buffer is written again.
+			SimpleShutterPace();
 			NSCALL(GetBaseDevice()->m_pOutputMethod->Output(false, this, NULL));
-			NSCALL(hrPresent = CallPresent());
+			{
+				LARGE_INTEGER t0, t1;
+				QueryPerformanceCounter(&t0);
+				NSCALL(hrPresent = CallPresent());
+				QueryPerformanceCounter(&t1);
+				SimpleShutterPaceObserve(t1.QuadPart - t0.QuadPart);
+			}
 			if (pHistory) pHistory->AfterPresent();
 			GetBaseDevice()->m_pOutputMethod->AfterPresent(false);
 			break;

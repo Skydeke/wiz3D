@@ -24,6 +24,9 @@ public:
 	// Forces PresentationInterval = INTERVAL_ONE so every eye-Present blocks
 	// to a vblank boundary (see the comment in Output_dx9.cpp).
 	virtual void	ModifyPresentParameters(IDirect3D9* pd3d, UINT nAdapter, D3DPRESENT_PARAMETERS* pPresentationParameters);
+	// Blocks until the host helper's published display vblank.  Returns false
+	// when the helper has not anchored a clock yet.
+	virtual bool	WaitForDisplayVBlank();
 private:
 	bool	m_bSwapEyes;
 	Nvstusb::Emitter	m_emitter;

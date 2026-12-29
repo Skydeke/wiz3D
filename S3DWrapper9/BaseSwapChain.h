@@ -170,6 +170,30 @@ public:
 	void			DrawOSD( float fFrameTimeDelta );
 	void			WriteJPSScreenshot(bool applyGammaCorrection = false);
 
+	// Simple (no presenter thread) shutter pacing. Windowed D3D9 present
+	// intervals are advisory: DXVK and the desktop compositor commonly ignore
+	// the forced D3DPRESENT_INTERVAL_ONE, so both eye presents of a pair can
+	// complete inside one refresh slot (tearing; the host helper logs them as
+	// coalesced "bursty swaps"). When the chain is windowed this spaces every
+	// eye present evenly at the display refresh, giving each eye its own slot.
+	//
+	// It is self-measuring: SimpleShutterPaceObserve() watches how long each
+	// Present actually blocks and only engages the wait once presents are seen
+	// returning immediately (vsync not applied). On a system that already
+	// honours the windowed interval the pacer stays off, so the frame rate is
+	// never halved by a double wait. No-op in fullscreen and when
+	// WIZ3D_NO_SIMPLE_PACER is set.
+	void			SimpleShutterPace();
+	void			SimpleShutterPaceObserve(LONGLONG presentTicks);
+	bool			m_simplePaceInit;
+	bool			m_simplePaceEnabled;
+	bool			m_simplePaceActive;
+	unsigned		m_simplePaceFastCount;
+	unsigned		m_simplePaceSlowCount;
+	LARGE_INTEGER	m_simplePaceFreq;
+	LARGE_INTEGER	m_simplePacePeriod;
+	LARGE_INTEGER	m_simplePaceNext;
+
 	IDirect3DSurface9* GetLeftBackBufferRT();
 	IDirect3DTexture9* GetLeftBackBufferTex();
 	IDirect3DTexture9* GetLeftDepthStencilTex();

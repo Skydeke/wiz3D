@@ -191,8 +191,21 @@ STDMETHODIMP CDirect3D9::CreateDevice( UINT Adapter, D3DDEVTYPE DeviceType, HWND
 	// whether rendering even started. Issue #38 diagnostic hook.
 	static volatile LONG s_firstCreateDevice = 0;
 	if (InterlockedCompareExchange(&s_firstCreateDevice, 1, 0) == 0)
+	{
 		D9Log("  CDirect3D9::CreateDevice first call wrapper=%p Adapter=%u DevType=%d BehaviorFlags=0x%08lX hFocus=%p\n",
 			(void*)this, (unsigned)Adapter, (int)DeviceType, (unsigned long)BehaviorFlags, (void*)hFocusWindow);
+		// Windowed/interval state decides whether the display paces presents on
+		// its own; log it so frame-cadence reports (tearing, doubled present
+		// counts) can be traced back to the swap-chain mode the game asked for.
+		if (pPresentationParameters)
+			D9Log("    PresentParams: %ux%u windowed=%d interval=0x%08lX swapEffect=%d bbCount=%u\n",
+				(unsigned)pPresentationParameters->BackBufferWidth,
+				(unsigned)pPresentationParameters->BackBufferHeight,
+				(int)pPresentationParameters->Windowed,
+				(unsigned long)pPresentationParameters->PresentationInterval,
+				(int)pPresentationParameters->SwapEffect,
+				(unsigned)pPresentationParameters->BackBufferCount);
+	}
 	HRESULT hResult = S_OK;
 	if (gInfo.UseMonoDeviceWrapper)
 	{
@@ -206,6 +219,7 @@ STDMETHODIMP CDirect3D9::CreateDevice( UINT Adapter, D3DDEVTYPE DeviceType, HWND
 			m_Direct3D9.GetReal(), GetAdapterNumber(Adapter), GetDeviceTypeString(DeviceType),
 			hFocusWindow, GetBehaviorFlagsString(BehaviorFlags), 
 			GetPresentationParametersString(pPresentationParameters)));
+		D9Log("    CDirect3D9::CreateDevice Initialize (mono) hr=0x%08lX\n", (unsigned long)hResult);
 		if(FAILED(hResult))
 		{
 			*ppReturnedDeviceInterface = 0;
@@ -262,6 +276,10 @@ STDMETHODIMP CDirect3D9::CreateDevice( UINT Adapter, D3DDEVTYPE DeviceType, HWND
 		m_Direct3D9.GetReal(), GetAdapterNumber(Adapter), GetDeviceTypeString(DeviceType),
 		hFocusWindow, GetBehaviorFlagsString(BehaviorFlags), 
 		GetPresentationParametersString(pPresentationParameters)));
+	// Always-on: a failed CreateDevice is fatal for the game (it dereferences the
+	// null out-interface and dies), so log the HRESULT unconditionally -- the
+	// DEBUG_MESSAGE path above is stripped in release builds.
+	D9Log("    CDirect3D9::CreateDevice Initialize (stereo) hr=0x%08lX\n", (unsigned long)hResult);
 	if(FAILED(hResult))
 	{
 		*ppReturnedDeviceInterface = 0;

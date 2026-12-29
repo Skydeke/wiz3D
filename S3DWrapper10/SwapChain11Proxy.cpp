@@ -1500,6 +1500,12 @@ bool SwapChain11Proxy::RunNvidia3DShutter(ID3D11DeviceContext* ctx)
     if (m_nvstusb.ShouldInvertEyes())  right = !right;
     m_nvstusbEyeRight = right;
 
+    // Pin this eye to a real scanout boundary before drawing it.  The host
+    // helper publishes the display's vblank clock; without it the present
+    // cadence free-runs against the panel and the tear line slowly walks.  A
+    // false return means no helper anchor, in which case we simply don't wait.
+    m_nvstusb.WaitForDisplayVBlank();
+
     // Flip-model swap chains rotate the back buffer each Present; point at the
     // current one before drawing this frame's first eye.
     RefreshRealBBRTV();
@@ -1516,8 +1522,12 @@ bool SwapChain11Proxy::RunNvidia3DShutter(ID3D11DeviceContext* ctx)
         dm.dmSize = sizeof(dm);
         if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm))
             hz = dm.dmDisplayFrequency;
-        DDILog("SwapChain11Proxy::RunNvidia3DShutter: frame-sequential double-present active (display=%lu Hz; needs >=120 for 60 Hz/eye)\n",
-               (unsigned long)hz);
+        std::uint64_t lastV = 0;
+        std::uint32_t periodUs = 0;
+        const bool hasAnchor = m_nvstusb.GetDisplayVBlank(lastV, periodUs);
+        DDILog("SwapChain11Proxy::RunNvidia3DShutter: frame-sequential double-present active (display=%lu Hz; needs >=120 for 60 Hz/eye), vblank anchor=%s%s\n",
+               (unsigned long)hz, hasAnchor ? "yes" : "no",
+               hasAnchor ? "" : " (present cadence free-runs)");
     }
 
     // Publish the target display's EDID base so the host re-anchors its vblank
@@ -2138,7 +2148,11 @@ HRESULT SwapChain11Proxy::PresentFrame(bool present1, UINT SyncInterval, UINT Fl
             }
             // The first Present may have rotated the flip-model back buffer;
             // re-point at the current one so the paired eye doesn't land in a
-            // buffer that's being scanned out.
+            // buffer that's being scanned out.  Pin to the next display vblank
+            // first so the paired eye lands one refresh after the first, on its
+            // own scanout boundary (the anchor is what stops the L/R cadence
+            // drifting against the panel).
+            m_nvstusb.WaitForDisplayVBlank();
             RefreshRealBBRTV();
             if (BlitNvidia3DShutterEye(ctx2, !m_nvstusbEyeRight))
             {

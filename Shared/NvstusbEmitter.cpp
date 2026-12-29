@@ -55,6 +55,64 @@ std::uint64_t Emitter::NowClockMonotonicUs() {
       (counter.QuadPart * 1000000LL) / freq.QuadPart);
 }
 
+bool Emitter::GetDisplayVBlank(std::uint64_t& lastVblankUs,
+                               std::uint32_t& periodUs) const {
+  if (!m_base) {
+    return false;
+  }
+  // HI/LO are separate 32-bit atomics.  Read LO, HI, LO and re-read once on a
+  // torn pair; for a 60-120 Hz clock a single retry is ample.
+  std::uint32_t lo1 = At(NVSTUSB_SHM_OFF_VBLANK_LO)->load(std::memory_order_relaxed);
+  std::uint32_t hi = At(NVSTUSB_SHM_OFF_VBLANK_HI)->load(std::memory_order_relaxed);
+  std::uint32_t lo2 = At(NVSTUSB_SHM_OFF_VBLANK_LO)->load(std::memory_order_relaxed);
+  if (lo1 != lo2) {
+    lo1 = lo2;
+    hi = At(NVSTUSB_SHM_OFF_VBLANK_HI)->load(std::memory_order_relaxed);
+  }
+  periodUs = At(NVSTUSB_SHM_OFF_PERIOD_US)->load(std::memory_order_relaxed);
+  lastVblankUs = (static_cast<std::uint64_t>(hi) << 32) | lo1;
+  return lastVblankUs != 0 && periodUs != 0;
+}
+
+bool Emitter::WaitForDisplayVBlank() {
+  std::uint64_t last = 0;
+  std::uint32_t period = 0;
+  if (!GetDisplayVBlank(last, period)) {
+    return false;
+  }
+
+  const std::uint64_t now0 = NowClockMonotonicUs();
+  // A clock mismatch or a dead helper would leave the anchor far in the past.
+  // A *live* helper refreshes it every vblank, so anything older than a quarter
+  // of a second is stale; reject it and let the caller fall back rather than
+  // phase-lock to a clock that is no longer tracking the panel.
+  if (now0 <= last || now0 - last > 250000ULL) {
+    return false;
+  }
+
+  std::uint64_t next = last + period;
+  if (next <= now0) {
+    const std::uint64_t missed = (now0 - last) / period + 1;
+    next = last + missed * period;
+  }
+
+  // Spin (yielding) until the boundary.  timeBeginPeriod is deliberately NOT
+  // used here: this source is linked into projects that do not pull in winmm,
+  // and Sleep(1) without it would overshoot by a whole timer quantum.
+  const std::uint64_t budget = static_cast<std::uint64_t>(period) * 4;
+  for (;;) {
+    const std::uint64_t t = NowClockMonotonicUs();
+    if (t >= next) {
+      break;
+    }
+    if (t - now0 > budget) {
+      break;  // clock hiccup; don't wedge the present path
+    }
+    Sleep(0);
+  }
+  return true;
+}
+
 void Emitter::Init() {
   MapRegion();
   if (!m_base) {

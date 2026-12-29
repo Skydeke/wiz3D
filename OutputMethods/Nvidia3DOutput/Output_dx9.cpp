@@ -117,6 +117,14 @@ void Nvidia3DOutput::ModifyPresentParameters(IDirect3D9* /*pd3d*/, UINT /*nAdapt
   }
 }
 
+bool Nvidia3DOutput::WaitForDisplayVBlank() {
+  // The host helper publishes the panel's kernel-confirmed vblank clock in the
+  // shared region; blocking on it pins each eye present to a scanout boundary,
+  // which is what stops the L/R cadence from slowly walking against the panel.
+  // false = no anchor (helper absent) -> the swap chain uses its timer pacer.
+  return m_emitter.WaitForDisplayVBlank();
+}
+
 HRESULT Nvidia3DOutput::Output(bool bLeft, CBaseSwapChain *pSwapChain,
                                RECT *pDestRect) {
   if (!pSwapChain)

@@ -68,6 +68,20 @@ class Emitter {
   // a hardcoded divisor (Wine's QPC is 10 MHz today; that is not guaranteed).
   static std::uint64_t NowClockMonotonicUs();
 
+  // Host-published display vblank anchor: CLOCK_MONOTONIC us of the most recent
+  // kernel-confirmed vblank and the measured period.  Returns false until the
+  // helper has published one (both zero).  This is the anchor that lets the
+  // producer pin each eye present to a real scanout boundary instead of
+  // free-running against the panel (which shows up as a slowly walking tear).
+  bool GetDisplayVBlank(std::uint64_t& lastVblankUs, std::uint32_t& periodUs) const;
+
+  // Blocks until the next host-published vblank boundary, so the caller's next
+  // present scans out at the top of a fresh frame.  Spins the last ~1.5 ms for
+  // sub-millisecond phase accuracy.  Returns false when there is no usable
+  // anchor (helper absent, or the anchor has gone stale) so the caller can fall
+  // back without waiting.
+  bool WaitForDisplayVBlank();
+
  private:
   std::atomic<std::uint32_t>* At(std::uintptr_t off) const;
   bool MapRegion();

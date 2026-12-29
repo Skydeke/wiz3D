@@ -509,6 +509,10 @@ bool SwapChain10Proxy::RunNvidia3DShutter()
     if (m_nvstusb.ShouldInvertEyes()) right = !right;
     m_nvstusbEyeRight = right;
 
+    // Pin this eye to a real scanout boundary before drawing it (see DX11's
+    // RunNvidia3DShutter); false = no helper anchor, so don't wait.
+    m_nvstusb.WaitForDisplayVBlank();
+
     // Flip-model swap chains rotate the back buffer each Present; point at the
     // current one before drawing this frame's first eye.
     RefreshRealBBRTV();
@@ -819,7 +823,10 @@ HRESULT STDMETHODCALLTYPE SwapChain10Proxy::Present(UINT SyncInterval, UINT Flag
     static const int s_nvstusbSinglePresent = getenv("WIZ3D_NVSTUSB_SINGLE_PRESENT") ? 1 : 0;
     if (m_nvstusbActiveFrame && gInfo.Input.StereoActive && !gInfo.ForceVSyncOff && !s_nvstusbSinglePresent && SUCCEEDED(hr))
     {
-        // The first Present may have rotated a flip-model back buffer.
+        // The first Present may have rotated a flip-model back buffer.  Pin the
+        // paired eye to the next display vblank so it lands one refresh after
+        // the first instead of coalescing with it.
+        m_nvstusb.WaitForDisplayVBlank();
         RefreshRealBBRTV();
         if (BlitNvidia3DShutterEye(!m_nvstusbEyeRight))
         {
@@ -852,7 +859,10 @@ HRESULT STDMETHODCALLTYPE SwapChain10Proxy::Present1(UINT SyncInterval, UINT Pre
     static const int s_nvstusbSinglePresent = getenv("WIZ3D_NVSTUSB_SINGLE_PRESENT") ? 1 : 0;
     if (m_nvstusbActiveFrame && gInfo.Input.StereoActive && !gInfo.ForceVSyncOff && !s_nvstusbSinglePresent && SUCCEEDED(hr))
     {
-        // The first Present may have rotated a flip-model back buffer.
+        // The first Present may have rotated a flip-model back buffer.  Pin the
+        // paired eye to the next display vblank so it lands one refresh after
+        // the first instead of coalescing with it.
+        m_nvstusb.WaitForDisplayVBlank();
         RefreshRealBBRTV();
         if (BlitNvidia3DShutterEye(!m_nvstusbEyeRight))
         {

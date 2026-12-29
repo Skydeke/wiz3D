@@ -31,6 +31,13 @@ public:
 	virtual HRESULT Output(bool bLeft, CBaseSwapChain* pSwapChain, RECT* pDestRect) { return D3DERR_INVALIDCALL; }
 	virtual void AfterPresent(bool bLeft) { }
 
+	// Pin the next eye present to the display vblank when the output owns a
+	// display-clock anchor (the Nvidia3D shutter's nvstusb emitter publishes
+	// one from the Linux host helper).  Blocks until the boundary and returns
+	// true, or returns false when there is no anchor so the swap chain falls
+	// back to its own free-running pacer.
+	virtual bool WaitForDisplayVBlank() { return false; }
+
 	virtual bool FindAdapter( LPDIRECT3D9 pDirect3D9, UINT DeviceNum, D3DDEVTYPE &DeviceType, UINT Adapters[2] );
 	virtual UINT GetOutputChainsNumber() { return 1; }
 	virtual DWORD InitSecondBBColor() { return 0xFF000000; }
