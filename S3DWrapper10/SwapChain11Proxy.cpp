@@ -10,6 +10,7 @@
 #include "..\S3DAPI\ReadData.h"      // WriteInputData — persist hotkey-tuned stereo
 #include "..\S3DAPI\KeyboardHook.h"  // gKbdHook — the DX9 paths' hotkey thread
 #include "..\S3DAPI\ConvertImages.h"  // GetBitWidthOfDXGIFormat
+#include "..\S3DAPI\Zondision.h"      // ZondisionTick / ZondisionShutdown (OUTMODE_ZONDISION)
 #include "Utils.h"                    // SaveImageToFile, screenshot extensions
 #include "ProductNames.h"
 #include "OSDRenderer.h"              // on-screen display overlay
@@ -92,6 +93,7 @@ SwapChain11Proxy::~SwapChain11Proxy()
     // teardown, but the COM-wrap path never did, so tuning died with the run.
     WriteInputData(&gInfo.Input);
     gKbdHook.clear();
+    ::wiz3d::ZondisionShutdown();   // idempotent; no-op when the session wasn't started
     for (ID3D11Query*& q : m_frameEvents) if (q) { q->Release(); q = nullptr; }
     if (m_osd)   { delete m_osd;   m_osd   = nullptr; }
     if (m_laser) { delete m_laser; m_laser = nullptr; }
@@ -898,6 +900,10 @@ void SwapChain11Proxy::DoComposite()
     D3D11_PRIMITIVE_TOPOLOGY gameTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     if (!gameState) ctx->IAGetPrimitiveTopology(&gameTopology);
     const OutputMode mode = SelectedOutputMode();
+    // Zondision glasses-free display: lazy-init ZimoAdapter.dll + 3DS SDK, keep
+    // Set3D in sync with StereoActive. The Zondision display weaves our Half-SBS
+    // screen output on its own; here we only drive the SDK lifecycle.
+    ::wiz3d::ZondisionTick();
     // Katanga: produce the wide-SBS composite and publish to the shared tex.
     // If Katanga isn't running / init fails, fall through to the compositor
     // below so the user still sees Half-SBS on their screen (sensible fallback).
@@ -1300,7 +1306,13 @@ HRESULT SwapChain11Proxy::EnsureKatangaSBSTexture()
     // aspect ratio.
     const UINT        wantW   = m_bbWidth * 2;
     const UINT        wantH   = m_bbHeight;
-    const DXGI_FORMAT wantFmt = m_bbFormat;
+    // 0.5.1: strip _SRGB from the scratch tex's format so the RTV we render
+    // into matches the UNORM-typed shared tex Katanga's consumer opens
+    // (KatangaProducer::OnBackbufferReady strips _SRGB on its side too).
+    // Without this the scratch bytes are gamma-encoded and Katanga sees them
+    // as linear -- visible as washed-out / darker image, not "no output" --
+    // but a consistent pair is needed so the two textures agree.
+    const DXGI_FORMAT wantFmt = wiz3d::KatangaProducer::StripSrgb(m_bbFormat);
     if (!wantW || !wantH || wantFmt == DXGI_FORMAT_UNKNOWN) return E_FAIL;
     if (m_katangaSBSTex && m_katangaSBSW == wantW && m_katangaSBSH == wantH && m_katangaSBSFmt == wantFmt)
         return S_OK;
@@ -1377,8 +1389,15 @@ bool SwapChain11Proxy::RunKatanga(ID3D11DeviceContext* ctx)
     if (s_logged < 3)
     {
         ++s_logged;
-        DDILog("SwapChain11Proxy::RunKatanga: published SBS %ux%u -> Katanga shared tex (BB %ux%u)\n",
-               m_katangaSBSW, m_katangaSBSH, m_bbWidth, m_bbHeight);
+        // Telemetry: exact format + eye convention we're shipping. Helps
+        // separate per-consumer symptom reports (Katanga.exe vs VRScreenCap
+        // vs WibbleWobble) from genuine bugs. See Shared/KatangaProducer.cpp
+        // PublishFrame for the half-swap convention applied below.
+        DDILog("SwapChain11Proxy::RunKatanga: published SBS %ux%u fmt=%d (BB %ux%u fmt=%d) swap_eyes=%d convention=%s\n",
+               m_katangaSBSW, m_katangaSBSH, (int)m_katangaSBSFmt,
+               m_bbWidth, m_bbHeight, (int)m_bbFormat,
+               gInfo.Input.SwapEyes ? 1 : 0,
+               gInfo.Input.SwapEyes ? "parallel" : "bo3b-cross-eyed");
     }
     return true;
 }

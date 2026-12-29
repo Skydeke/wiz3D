@@ -13,12 +13,44 @@
 struct DataInput;
 
 #define PROFILES_VERSION 1
-bool ReadConfigRouterType();
-void ReadProfilesRouterType();
+// 0.4.3: S3DAPI_API export required so the DX9 + DX10/11 wrapper DLLs can
+// link these at CI Release config. Without it, the symbols resolve locally
+// in Final Release (which has different linker settings) but the Release
+// smoke-test build gets LNK2001 on ShaderHunter9.obj / S3DWrapperD3D10.obj.
+bool S3DAPI_API ReadConfigRouterType();
+void S3DAPI_API ReadProfilesRouterType();
 void S3DAPI_API FreeProfiles();
 
 void S3DAPI_API ReadCurrentProfile( DWORD Vendor );
 void S3DAPI_API WriteInputData(DataInput* overrideInput);
+
+// 0.5.0 ShaderHunter mono-this-CRC (Numpad 4). Mutates g_ProfileData so the
+// stereo pipeline treats this shader as mono immediately, and appends a
+// <Mono><Vertex/PixelShader CRC="..."/></Mono> entry to the per-user
+// UserProfile.xml so the fix survives a game restart. Idempotent — repeat
+// calls with the same CRC+stage leave the file (and the map entry) unchanged.
+//
+// stage: 0 = VS, 1 = PS. Returns true if the entry was newly added, false if
+// it was already present or the user profile infrastructure wasn't available.
+// The caller is expected to be a hotkey handler on the KeyboardHook thread;
+// writes to g_ProfileData are unsynchronised, matching the existing
+// MaybeReloadProfileBetweenFrames pattern for Ctrl+F5.
+bool S3DAPI_API SaveMonoShaderCRCToUserProfile(DWORD crc, int stage);
+
+// 0.5.0 toggle: companion of SaveMonoShaderCRCToUserProfile. Removes the
+// <VertexShader CRC=...>/<PixelShader CRC=...> entry from UserProfile.xml's
+// <Mono> block AND clears m_Multiplier/m_bSkipStereo on the hot
+// g_ProfileData entry so the shader renders stereo again on the very next
+// draw. Returns true if an entry was actually removed, false if the CRC
+// wasn't in the file.
+bool S3DAPI_API RemoveMonoShaderCRCFromUserProfile(DWORD crc, int stage);
+
+// 0.5.0 toggle query: returns true if the (crc, stage) pair has a
+// <VertexShader CRC=...>/<PixelShader CRC=...> entry inside the active
+// game's <Mono> block in UserProfile.xml. Used by Numpad 4 to decide
+// between save and remove on the current cycle target.
+bool S3DAPI_API IsMonoShaderCRCInUserProfile(DWORD crc, int stage);
+
 extern S3DAPI_API TiXmlNode* g_outputConfig;
 
 // Serialize the active output method's config subtree (g_outputConfig) to an

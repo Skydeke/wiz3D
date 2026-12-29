@@ -51,17 +51,21 @@ bool KatangaProducerDX9::IsKatangaRunning()
 bool KatangaProducerDX9::TryInit()
 {
     if (m_SetupMutex && m_MappedView) return true;
-    if (m_InitAttempted && !m_SetupMutex) return false;
 
-    m_InitAttempted = true;
-
+    // 0.5.1: probe the setup mutex every call so Katanga launched AFTER
+    // the game recovers without a game restart. See KatangaProducer::TryInit
+    // for the full rationale. OpenMutexW is cheap; the expensive mapping
+    // work past this point only runs once, when Katanga is actually up.
     m_SetupMutex = OpenMutexW(SYNCHRONIZE, FALSE, kKatangaMutexName);
     if (!m_SetupMutex) return false;
+
+    m_InitAttempted = true;
 
     m_MappedFile = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kKatangaMappedFileName);
     if (!m_MappedFile)
     {
         CloseHandle(m_SetupMutex); m_SetupMutex = nullptr;
+        m_InitAttempted = false;
         return false;
     }
 
@@ -70,6 +74,7 @@ bool KatangaProducerDX9::TryInit()
     {
         CloseHandle(m_MappedFile); m_MappedFile = nullptr;
         CloseHandle(m_SetupMutex); m_SetupMutex = nullptr;
+        m_InitAttempted = false;
         return false;
     }
     return true;
@@ -147,8 +152,13 @@ bool KatangaProducerDX9::PublishFrame(IDirect3DDevice9* device,
     RECT dstLeft  = { 0,       0, (LONG)eyeW,     (LONG)eyeH };
     RECT dstRight = { (LONG)eyeW, 0, (LONG)m_SbsWidth, (LONG)eyeH };
 
-    IDirect3DSurface9* srcLeft  = swapEyes ? rightEye : leftEye;
-    IDirect3DSurface9* srcRight = swapEyes ? leftEye  : rightEye;
+    // bo3b's Katanga protocol is cross-eyed: right-eye on left half of the
+    // SBS texture, left-eye on right half. See InProc_DX11.cpp lines 294-300
+    // and the top-of-file comment "we need to swap eyes for Unity". Default
+    // to the bo3b convention; SwapEyes=1 reverts to parallel SBS for
+    // non-Katanga consumers (VRScreenCap et al.) that expect left-on-left.
+    IDirect3DSurface9* srcLeft  = swapEyes ? leftEye  : rightEye;
+    IDirect3DSurface9* srcRight = swapEyes ? rightEye : leftEye;
 
     // StretchRect handles format conversion if needed (unlikely since we
     // match the backbuffer format). Point filter avoids per-eye blurring.

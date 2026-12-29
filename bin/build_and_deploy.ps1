@@ -96,6 +96,29 @@ if (-not $SkipBuild) {
             Write-Host "  (S3DWrapperD3D12 msbuild exit $LASTEXITCODE - DX12 stereo wrapper may be missing from the hd3d/dx12 deploy)" -ForegroundColor Yellow
         }
     }
+
+    # ZimoAdapter.dll is a thin wrapper around the Zondision 3DS SDK, loaded at
+    # runtime by the Vulkan layer (and, in a future cycle, the DX wrappers) when
+    # the user picks OUTMODE_ZONDISION. Side-built only when the SDK headers are
+    # present on the build PC (SDK itself is never committed -- lib/ is gitignored).
+    $zimoAdapter = Join-Path $repoRoot 'ZimoAdapter\ZimoAdapter.vcxproj'
+    $zondisionSdkInc = Join-Path $repoRoot 'lib\Zondision\3DS_CSDK_V5.0.4.5\inc\3DS_SDK.h'
+    if ((Test-Path $zimoAdapter) -and (Test-Path $zondisionSdkInc)) {
+        foreach ($p in @(@{Plat='Win32'; Alias='32-bit'}, @{Plat='x64'; Alias='64-bit'})) {
+            $vsPlat = $p.Plat
+            if (-not ($archs -contains $vsPlat)) { continue }
+            Write-Host ""
+            Write-Host "=== Building ZimoAdapter.vcxproj  Release|$vsPlat (side-build) ===" -ForegroundColor Cyan
+            & $msbuild $zimoAdapter /p:Configuration=Release /p:Platform=$vsPlat /m /nologo /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  (ZimoAdapter $vsPlat msbuild exit $LASTEXITCODE - Zondision output may be missing from the $($p.Alias) deploys)" -ForegroundColor Yellow
+            }
+        }
+    }
+    elseif (Test-Path $zimoAdapter) {
+        Write-Host ""
+        Write-Host "  (skipping ZimoAdapter.vcxproj: Zondision SDK headers not on this build PC)" -ForegroundColor DarkGray
+    }
 }
 
 Write-Host ""

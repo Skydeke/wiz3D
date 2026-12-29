@@ -21,6 +21,8 @@
 #include <tchar.h>
 
 #include "../S3DAPI/GlobalData.h"
+#include <Shlwapi.h>     // PathRemoveFileSpec for the Numpad 4 save-path toast
+#pragma comment(lib, "Shlwapi.lib")
 #include "../S3DAPI/ReadData.h"
 #include "../S3DAPI/ShaderProfileData.h"
 #include "../CommonUtils/System.h"
@@ -55,9 +57,35 @@ inline CrcStageKey MakeKey(uint32_t crc, HuntStage s) { return (uint64_t(crc) <<
 std::unordered_map<CrcStageKey, HuntMeta>   s_known;
 std::unordered_set<CrcStageKey>             s_drewThisFrame;
 std::unordered_map<CrcStageKey, uint32_t>   s_drawCountForFrame;
+// 0.4.5 issue #52: per-shader set of bound-texture fingerprints seen over the
+// hunt session. Lives until hunt exit / capture, so the Numpad 3 report shows
+// every texture CRC an author might want to filter on with `<When TextureCRC=>`.
+std::unordered_map<CrcStageKey, std::unordered_set<uint32_t>> s_texCRCsForShader;
 std::vector<CrcStageKey>                    s_cycle;
 size_t                                      s_cycleIdx = 0;
-CrcStageKey                                 s_hidden   = 0;
+
+// 0.5.0 port from DX11: s_hidden promoted to atomic so hot-path
+// HunterShouldSkipDraw reads lock-free. Hotkey writers still take s_lock to
+// update the atomic together with cycle state.
+std::atomic<uint64_t>                       s_hidden{ 0 };
+
+// 0.5.0 cycle-flash: HunterShouldSkipDraw returns true for 15 of every 30
+// frames so the hunted shader visibly flashes on/off at ~2 Hz. FrameEnd
+// increments; OnToggle / OnCycle* reset to start in the hidden half so the
+// first visual response is "it disappeared".
+std::atomic<uint32_t>                       s_flashFrame{ 0 };
+constexpr uint32_t                          kFlashPeriod = 30;
+constexpr uint32_t                          kFlashHidden = 15;
+
+// 0.5.0 Numpad 5 draw-level granularity. In Draw mode, ShouldSkipDraw
+// flashes only the specific draw-of-CRC at index s_drawCycleIdx. NoteDraw
+// bumps s_currentDrawIdx for each matching draw per frame; FrameEnd
+// snapshots the count into s_drawCycleSize.
+enum class HuntGranularity : uint8_t { CRC = 0, Draw = 1 };
+std::atomic<uint8_t>                        s_granularity{ (uint8_t)HuntGranularity::CRC };
+std::atomic<uint32_t>                       s_currentDrawIdx{ 0 };
+size_t                                      s_drawCycleIdx = 1;
+size_t                                      s_drawCycleSize = 0;
 
 // 0.4.1 save-toast. See S3DWrapper10/ShaderHunter.cpp for the design.
 uint64_t                                    s_flashDeadline  = 0;
@@ -141,6 +169,18 @@ void HunterNoteCreated(uint32_t crc, HuntStage stage, const void* bytecode, uint
 void HunterNoteDraw(uint32_t vsCrc, uint32_t psCrc)
 {
     if (!PathIsOn()) return;
+    // 0.5.0 Numpad 5: bump the per-draw counter if the bound VS or PS matches
+    // the selected CRC. Atomic — ShouldSkipDraw reads this right after.
+    const uint64_t hidden = s_hidden.load(std::memory_order_relaxed);
+    if (hidden)
+    {
+        const uint32_t crc = (uint32_t)(hidden >> 1);
+        const bool isVS = ((hidden & 1) == 0);
+        const uint32_t boundCrc = isVS ? vsCrc : psCrc;
+        if (boundCrc == crc)
+            s_currentDrawIdx.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     std::lock_guard<std::mutex> g(s_lock);
     if (vsCrc)
     {
@@ -156,19 +196,37 @@ void HunterNoteDraw(uint32_t vsCrc, uint32_t psCrc)
     }
 }
 
+void HunterNoteDrawTexture(uint32_t shaderCrc, HuntStage stage, uint32_t textureCrc)
+{
+    if (!shaderCrc || !textureCrc) return;
+    if (!PathIsOn()) return;
+    std::lock_guard<std::mutex> g(s_lock);
+    s_texCRCsForShader[MakeKey(shaderCrc, stage)].insert(textureCrc);
+}
+
 bool HunterShouldSkipDraw(uint32_t vsCrc, uint32_t psCrc)
 {
-    if (!PathIsOn()) return false;
-    CrcStageKey hidden;
-    {
-        std::lock_guard<std::mutex> g(s_lock);
-        hidden = s_hidden;
-    }
+    // 0.5.0 cycle-flash (port from DX11): the hunted shader flashes on/off
+    // at ~2 Hz (15/30 frames hidden). Not continuous-hide — keeps Unity /
+    // Mono.dll runtimes from null-derefing on expected outputs. State is
+    // cleared on hunt-exit in HunterOnToggle so the game recovers cleanly.
+    // Numpad 4 remains the engine-safe way to persist a mono fix.
+    const uint64_t hidden = s_hidden.load(std::memory_order_relaxed);
     if (!hidden) return false;
-    uint32_t hiddenCrc  = (uint32_t)(hidden >> 1);
-    HuntStage hiddenStg = (HuntStage)(hidden & 1);
-    const uint32_t cand = (hiddenStg == HuntStage::VS) ? vsCrc : psCrc;
-    return cand == hiddenCrc;
+    const uint32_t crc = (uint32_t)(hidden >> 1);
+    const bool isVS = ((hidden & 1) == 0);
+    const uint32_t boundCrc = isVS ? vsCrc : psCrc;
+    if (boundCrc != crc) return false;
+
+    const auto gran = (HuntGranularity)s_granularity.load(std::memory_order_relaxed);
+    if (gran == HuntGranularity::Draw)
+    {
+        const uint32_t curIdx = s_currentDrawIdx.load(std::memory_order_relaxed);
+        if (s_drawCycleIdx == 0 || curIdx != (uint32_t)s_drawCycleIdx) return false;
+    }
+
+    const uint32_t f = s_flashFrame.load(std::memory_order_relaxed);
+    return (f % kFlashPeriod) < kFlashHidden;
 }
 
 void HunterFrameEnd()
@@ -177,10 +235,11 @@ void HunterFrameEnd()
     std::lock_guard<std::mutex> g(s_lock);
     s_cycle.assign(s_drewThisFrame.begin(), s_drewThisFrame.end());
     std::sort(s_cycle.begin(), s_cycle.end());
-    if (s_hidden)
+    const CrcStageKey hiddenNow = s_hidden.load(std::memory_order_relaxed);
+    if (hiddenNow)
     {
-        auto it = std::lower_bound(s_cycle.begin(), s_cycle.end(), s_hidden);
-        if (it != s_cycle.end() && *it == s_hidden)
+        auto it = std::lower_bound(s_cycle.begin(), s_cycle.end(), hiddenNow);
+        if (it != s_cycle.end() && *it == hiddenNow)
             s_cycleIdx = (size_t)(it - s_cycle.begin());
         else
             s_cycleIdx = 0;
@@ -189,6 +248,12 @@ void HunterFrameEnd()
     {
         s_cycleIdx = 0;
     }
+
+    // 0.5.0: advance the flash counter + snapshot per-draw counter.
+    s_flashFrame.fetch_add(1, std::memory_order_relaxed);
+    s_drawCycleSize = (size_t)s_currentDrawIdx.exchange(0, std::memory_order_acq_rel);
+    if (s_drawCycleSize && s_drawCycleIdx > s_drawCycleSize) s_drawCycleIdx = s_drawCycleSize;
+
     s_drewThisFrame.clear();
     s_drawCountForFrame.clear();
 }
@@ -198,23 +263,48 @@ void HunterOnToggle()
     std::lock_guard<std::mutex> g(s_lock);
     const bool next = !g_active.load(std::memory_order_relaxed);
     g_active.store(next, std::memory_order_release);
-    if (!next) s_hidden = 0;
+    if (!next)
+    {
+        // Leaving hunt — restore all draws (Unity-safe recovery).
+        s_hidden.store(0, std::memory_order_release);
+        // 0.4.5 issue #52: drop the texture-CRC sets so a fresh hunt gets a
+        // clean capture report (texture pointers aren't stable across
+        // Reset() / recreate, so stale entries would confuse authors).
+        s_texCRCsForShader.clear();
+    }
+    else
+    {
+        s_flashFrame.store(0, std::memory_order_relaxed);
+    }
     HLog("[hunt-dx9] %s\n", next ? "ENTER" : "EXIT");
 }
 
 void HunterOnCyclePrev()
 {
-    // Always log the outcome so a "nothing happens" complaint has a
-    // diagnostic trail. Mirror of the DX11 ShaderHunter.
     if (!PathIsOn()) { HLog("[hunt-dx9] prev: hunt mode is off (Numpad 0 to enter)\n"); return; }
     std::lock_guard<std::mutex> g(s_lock);
+    const auto gran = (HuntGranularity)s_granularity.load(std::memory_order_relaxed);
+    if (gran == HuntGranularity::Draw)
+    {
+        if (!s_drawCycleSize) { HLog("[hunt-dx9] prev: no draws of selected CRC this frame\n"); return; }
+        if (s_drawCycleIdx <= 1) s_drawCycleIdx = s_drawCycleSize;
+        else                     s_drawCycleIdx--;
+        s_flashFrame.store(0, std::memory_order_relaxed);
+        HLog("[hunt-dx9] prev -> draw %zu/%zu of CRC=0x%08X\n",
+             s_drawCycleIdx, s_drawCycleSize,
+             (uint32_t)(s_hidden.load(std::memory_order_relaxed) >> 1));
+        return;
+    }
     if (s_cycle.empty()) { HLog("[hunt-dx9] prev: cycle empty (no draws observed this frame yet)\n"); return; }
     if (s_cycleIdx == 0) s_cycleIdx = s_cycle.size() - 1;
     else                 s_cycleIdx--;
-    s_hidden = s_cycle[s_cycleIdx];
+    const CrcStageKey k = s_cycle[s_cycleIdx];
+    s_hidden.store(k, std::memory_order_release);
+    s_flashFrame.store(0, std::memory_order_relaxed);
+    s_drawCycleIdx = 1;
     HLog("[hunt-dx9] prev -> CRC=0x%08X stage=%s (%zu/%zu)\n",
-         (uint32_t)(s_hidden >> 1),
-         ((s_hidden & 1) ? "PS" : "VS"),
+         (uint32_t)(k >> 1),
+         ((k & 1) ? "PS" : "VS"),
          s_cycleIdx + 1, s_cycle.size());
 }
 
@@ -222,13 +312,97 @@ void HunterOnCycleNext()
 {
     if (!PathIsOn()) { HLog("[hunt-dx9] next: hunt mode is off (Numpad 0 to enter)\n"); return; }
     std::lock_guard<std::mutex> g(s_lock);
+    const auto gran = (HuntGranularity)s_granularity.load(std::memory_order_relaxed);
+    if (gran == HuntGranularity::Draw)
+    {
+        if (!s_drawCycleSize) { HLog("[hunt-dx9] next: no draws of selected CRC this frame\n"); return; }
+        if (s_drawCycleIdx == 0 || s_drawCycleIdx >= s_drawCycleSize) s_drawCycleIdx = 1;
+        else                                                           s_drawCycleIdx++;
+        s_flashFrame.store(0, std::memory_order_relaxed);
+        HLog("[hunt-dx9] next -> draw %zu/%zu of CRC=0x%08X\n",
+             s_drawCycleIdx, s_drawCycleSize,
+             (uint32_t)(s_hidden.load(std::memory_order_relaxed) >> 1));
+        return;
+    }
     if (s_cycle.empty()) { HLog("[hunt-dx9] next: cycle empty (no draws observed this frame yet)\n"); return; }
     s_cycleIdx = (s_cycleIdx + 1) % s_cycle.size();
-    s_hidden = s_cycle[s_cycleIdx];
+    const CrcStageKey k = s_cycle[s_cycleIdx];
+    s_hidden.store(k, std::memory_order_release);
+    s_flashFrame.store(0, std::memory_order_relaxed);
+    s_drawCycleIdx = 1;
     HLog("[hunt-dx9] next -> CRC=0x%08X stage=%s (%zu/%zu)\n",
-         (uint32_t)(s_hidden >> 1),
-         ((s_hidden & 1) ? "PS" : "VS"),
+         (uint32_t)(k >> 1),
+         ((k & 1) ? "PS" : "VS"),
          s_cycleIdx + 1, s_cycle.size());
+}
+
+void HunterOnToggleGranularity()
+{
+    if (!PathIsOn()) { HLog("[hunt-dx9] granularity: hunt mode is off (Ctrl+Numpad 0 to enter)\n"); return; }
+    std::lock_guard<std::mutex> g(s_lock);
+    const auto cur = (HuntGranularity)s_granularity.load(std::memory_order_relaxed);
+    const auto next = (cur == HuntGranularity::CRC) ? HuntGranularity::Draw : HuntGranularity::CRC;
+    s_granularity.store((uint8_t)next, std::memory_order_release);
+    if (next == HuntGranularity::Draw && s_drawCycleIdx == 0 && s_drawCycleSize) s_drawCycleIdx = 1;
+    s_flashFrame.store(0, std::memory_order_relaxed);
+    HLog("[hunt-dx9] granularity -> %s (draws of selected CRC last frame: %zu)\n",
+         next == HuntGranularity::CRC ? "CRC" : "Draw", s_drawCycleSize);
+}
+
+void HunterOnMonoCurrent()
+{
+    if (!PathIsOn()) { HLog("[hunt-dx9] mono: hunt mode is off (Ctrl+Numpad 0 to enter)\n"); return; }
+    CrcStageKey hidden;
+    {
+        std::lock_guard<std::mutex> g(s_lock);
+        CrcStageKey cur = s_hidden.load(std::memory_order_relaxed);
+        if (!cur && !s_cycle.empty())
+        {
+            s_cycleIdx = 0;
+            cur = s_cycle[0];
+            s_hidden.store(cur, std::memory_order_release);
+        }
+        hidden = cur;
+    }
+    if (!hidden) { HLog("[hunt-dx9] mono: nothing hidden and no draws seen yet\n"); return; }
+
+    const uint32_t crc = (uint32_t)(hidden >> 1);
+    const HuntStage stage = (HuntStage)(hidden & 1);
+    const int stageInt = (stage == HuntStage::VS) ? 0 : 1;
+
+    // 0.5.0 toggle semantics (port from DX11): second press un-monos the
+    // same CRC — clears live g_ProfileData and removes the UserProfile entry.
+    bool removed = false;
+    const bool wasMonoed = IsMonoShaderCRCInUserProfile((DWORD)crc, stageInt);
+    if (wasMonoed)
+        removed = RemoveMonoShaderCRCFromUserProfile((DWORD)crc, stageInt);
+    const bool added = !wasMonoed && SaveMonoShaderCRCToUserProfile((DWORD)crc, stageInt) != 0;
+    HLog("[hunt-dx9] mono CRC=0x%08X stage=%s %s\n",
+         crc, (stage == HuntStage::VS ? "VS" : "PS"),
+         wasMonoed ? (removed ? "removed" : "remove-failed")
+                   : (added   ? "added"   : "add-skipped-already-present"));
+
+    // 0.4.3: log the full save-path so users don't have to hunt for
+    // UserProfile.xml. Toast shows a short hint; proxy log carries full path.
+    TCHAR exeDirT[MAX_PATH] = {};
+    _tcscpy_s<MAX_PATH>(exeDirT, gInfo.ApplicationFileName);
+    PathRemoveFileSpec(exeDirT);
+    char exeDirA[MAX_PATH];
+#ifdef UNICODE
+    WideCharToMultiByte(CP_UTF8, 0, exeDirT, -1, exeDirA, MAX_PATH, nullptr, nullptr);
+#else
+    strncpy_s(exeDirA, exeDirT, _TRUNCATE);
+#endif
+    HLog("[hunt-dx9] mono -> %s\\UserProfile.xml\n", exeDirA);
+
+    char toast[192];
+    _snprintf_s(toast, _TRUNCATE,
+                "%s 0x%08X %s -> UserProfile.xml (next to game exe)",
+                wasMonoed ? "Un-mono" : "Mono",
+                crc, (stage == HuntStage::VS ? "VS" : "PS"));
+    std::lock_guard<std::mutex> g(s_lock);
+    s_flashDeadline = (uint64_t)GetTickCount64() + 2500;
+    strncpy_s(s_flashLeaf, toast, _TRUNCATE);
 }
 
 void HunterOnCapture()
@@ -237,16 +411,19 @@ void HunterOnCapture()
     CrcStageKey hidden;
     HuntMeta    meta;
     uint32_t    drawsSeen;
+    std::vector<uint32_t> texCrcs;
     {
         std::lock_guard<std::mutex> g(s_lock);
         // 0.4.1: if the user presses Numpad 3 before cycling, auto-pick the first
         // shader in the current cycle so the capture still fires. Matches DX11.
-        if (!s_hidden && !s_cycle.empty())
+        CrcStageKey cur = s_hidden.load(std::memory_order_relaxed);
+        if (!cur && !s_cycle.empty())
         {
             s_cycleIdx = 0;
-            s_hidden   = s_cycle[0];
+            cur = s_cycle[0];
+            s_hidden.store(cur, std::memory_order_release);
         }
-        hidden = s_hidden;
+        hidden = cur;
         if (!hidden) { HLog("[hunt-dx9] capture: nothing hidden and no draws seen yet\n"); return; }
         auto it = s_known.find(hidden);
         if (it == s_known.end())
@@ -257,6 +434,13 @@ void HunterOnCapture()
         meta = it->second;
         auto dit = s_drawCountForFrame.find(hidden);
         drawsSeen = (dit == s_drawCountForFrame.end()) ? 0 : dit->second;
+        // 0.4.5 issue #52: pull the texture-CRC set accumulated this hunt session.
+        auto tit = s_texCRCsForShader.find(hidden);
+        if (tit != s_texCRCsForShader.end())
+        {
+            texCrcs.assign(tit->second.begin(), tit->second.end());
+            std::sort(texCrcs.begin(), texCrcs.end());
+        }
     }
 
     uint32_t  crc   = (uint32_t)(hidden >> 1);
@@ -302,6 +486,28 @@ void HunterOnCapture()
     else
     {
         fprintf(fp, "No bytecode retained for this shader.\n");
+    }
+
+    // 0.4.5 issue #52: texture-pointer fingerprints observed on this shader's draws,
+    // so an author can pick which one to filter on in `<When TextureCRC="..."/>`.
+    // See TextureMatchesWhenFilter in BaseStereoRenderer_Main.cpp for the hash.
+    if (!texCrcs.empty())
+    {
+        fprintf(fp, "\n---- Bound textures seen (%u unique) ----\n", (unsigned)texCrcs.size());
+        for (uint32_t t : texCrcs) fprintf(fp, "  TextureCRC=0x%08X\n", t);
+        fprintf(fp, "\nAuthoring note: each CRC above fingerprints one game texture that\n"
+                    "was bound while this shader drew. To target just the draws of this\n"
+                    "shader that use a specific texture (e.g. a HUD reticle vs. a health\n"
+                    "bar that share the same shader), wrap the primitive in\n"
+                    "  <ShaderPatch CRC=\"0x%08X\" Stage=\"%s\">\n"
+                    "    <When TextureCRC=\"0x%08X\"><SkipStereo/></When>\n"
+                    "  </ShaderPatch>\n",
+                crc, (stage == HuntStage::VS ? "VS" : "PS"), texCrcs[0]);
+    }
+    else
+    {
+        fprintf(fp, "\n---- Bound textures seen ----\n"
+                    "   (none captured -- re-enter hunt, draw a frame or two, then press Numpad 3)\n");
     }
 
     // DX9's shader-fix path uses iZ3D-native profile XML. The capture report
@@ -350,15 +556,21 @@ HunterState HunterGetState()
     }
     if (!PathIsOn()) return out;
     out.active = true;
-    if (s_hidden)
+    const CrcStageKey hidden = s_hidden.load(std::memory_order_relaxed);
+    if (hidden)
     {
-        out.hiddenCRC   = (uint32_t)(s_hidden >> 1);
-        out.hiddenStage = (HuntStage)(s_hidden & 1);
-        auto it = s_drawCountForFrame.find(s_hidden);
+        out.hiddenCRC   = (uint32_t)(hidden >> 1);
+        out.hiddenStage = (HuntStage)(hidden & 1);
+        auto it = s_drawCountForFrame.find(hidden);
         out.drawsForHidden = (it == s_drawCountForFrame.end()) ? 0 : it->second;
         out.cycleIdx = s_cycleIdx + 1;
     }
     out.cycleSize = s_cycle.size();
+    // 0.5.0 Numpad 5 granularity + draw-cycle state (mirrors DX11).
+    out.drawGranularity = ((HuntGranularity)s_granularity.load(std::memory_order_relaxed)
+                            == HuntGranularity::Draw);
+    out.drawCycleIdx    = s_drawCycleIdx;
+    out.drawCycleSize   = s_drawCycleSize;
     return out;
 }
 
@@ -373,23 +585,35 @@ std::atomic<bool> g_profileReloadPending{ false };
 void RequestProfileReload()
 {
     g_profileReloadPending.store(true, std::memory_order_release);
-    HLog("[reload-dx9] Ctrl+F5 pressed — BaseProfile.xml reload queued\n");
+    HLog("[reload-dx9] Ctrl+F5 pressed — BaseProfile.xml + UserProfile.xml reload queued\n");
 }
 
 void MaybeReloadProfileBetweenFrames()
 {
     if (!g_profileReloadPending.exchange(false, std::memory_order_acq_rel))
         return;
-    HLog("[reload-dx9] re-parsing BaseProfile.xml ...\n");
+    HLog("[reload-dx9] re-parsing BaseProfile.xml + UserProfile.xml ...\n");
     g_ProfileData.VSCRCData.clear();
     g_ProfileData.PSCRCData.clear();
     g_ProfileData.GSCRCData.clear();
     FreeProfiles();
+    // 0.4.3 fix: FreeProfiles nulls g_docConfig + g_docSystemProfiles +
+    // g_docUserProfiles (and their cached nodes). Without the RouterType
+    // reloads below, ReadCurrentProfile's downstream ReadConfig()
+    // early-returns on g_docConfig==NULL and ReadProfilePart2Data(NULL)
+    // no-ops, so Ctrl+F5 wiped the CRC maps but never re-read BaseProfile
+    // or UserProfile from disk. ReadInputData never ran -> the
+    // PresetAtLoad snapshot stayed at game-launch values -> ResetToLoadedValues
+    // reverted the user's in-memory tuning -> the WriteInputData on game
+    // exit then persisted those reverted values back to UserProfile.xml,
+    // overwriting the user's saved separation / convergence / etc.
+    ReadConfigRouterType();
+    ReadProfilesRouterType();
     // DX9 doesn't park the VendorId globally the way DX10/11 does on
-    // gData.VendorId. Pass 0 — the reload reads BaseProfile.xml fresh and
-    // the vendor-specific selectors in ReadCurrentProfile fall back to
-    // generic. The initial device-create call still used the real vendor;
-    // we're only invalidating the ShaderPatch / ShaderOverride CRC maps.
+    // gData.VendorId. Pass 0 — the vendor-specific selectors in
+    // ReadCurrentProfile fall back to generic. The initial device-create
+    // call still used the real vendor; we're only invalidating the
+    // ShaderPatch / ShaderOverride CRC maps.
     ReadCurrentProfile(0);
     HLog("[reload-dx9] reload done, VS=%u PS=%u GS=%u entries\n",
          (unsigned)g_ProfileData.VSCRCData.size(),

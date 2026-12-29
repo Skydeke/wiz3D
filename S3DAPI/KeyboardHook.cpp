@@ -25,6 +25,88 @@ S3DAPI_API KeyboardHook gKbdHook;
 DWORD KeyboardHook::m_KeyRepeatRate = 30;
 DWORD KeyboardHook::m_KeyRepeatDelay = 250;
 
+namespace
+{
+// Low-byte VK code -> display name. The mapping hits the keys actually bound
+// in gInfo.hotKeyList[] -- numpad, F-keys, brackets/semicolon/l for the
+// presenter sleep/flush keys, PrintScreen for the stereo screenshot. Anything
+// else falls back to a bare hex.
+const char* VkName(unsigned vk)
+{
+    switch (vk)
+    {
+    case VK_MULTIPLY:   return "Num *";
+    case VK_ADD:        return "Num +";
+    case VK_SUBTRACT:   return "Num -";
+    case VK_DIVIDE:     return "Num /";
+    case VK_DECIMAL:    return "Num .";
+    case VK_NUMPAD0:    return "Num 0";
+    case VK_NUMPAD1:    return "Num 1";
+    case VK_NUMPAD2:    return "Num 2";
+    case VK_NUMPAD3:    return "Num 3";
+    case VK_NUMPAD4:    return "Num 4";
+    case VK_NUMPAD5:    return "Num 5";
+    case VK_NUMPAD6:    return "Num 6";
+    case VK_NUMPAD7:    return "Num 7";
+    case VK_NUMPAD8:    return "Num 8";
+    case VK_NUMPAD9:    return "Num 9";
+    case VK_F1:         return "F1";
+    case VK_F2:         return "F2";
+    case VK_F3:         return "F3";
+    case VK_F4:         return "F4";
+    case VK_F5:         return "F5";
+    case VK_F6:         return "F6";
+    case VK_F7:         return "F7";
+    case VK_F8:         return "F8";
+    case VK_F9:         return "F9";
+    case VK_F10:        return "F10";
+    case VK_F11:        return "F11";
+    case VK_F12:        return "F12";
+    case VK_SNAPSHOT:   return "PrintScreen";
+    case VK_OEM_4:      return "[";          // US layout -- bracket
+    case VK_OEM_6:      return "]";
+    case VK_OEM_1:      return ";";
+    case 'L':           return "L";
+    default:            return nullptr;
+    }
+}
+}  // namespace
+
+bool S3DAPI_API FormatHotKey(EventId e, char* out, size_t cap)
+{
+    if (!out || !cap) return false;
+    out[0] = '\0';
+    if ((unsigned)e >= (unsigned)MAX_EVENTS) return false;
+    // Find the HotKeyList entry matching this event id.
+    const HotKeyInfo* hit = nullptr;
+    for (unsigned i = 0; i < _countof(gInfo.HotKeyList); ++i)
+        if (gInfo.HotKeyList[i].id == e) { hit = &gInfo.HotKeyList[i]; break; }
+    if (!hit || !hit->code) { strncpy_s(out, cap, "<unbound>", _TRUNCATE); return false; }
+
+    const DWORD code = hit->code;
+    const unsigned mod = (code >> 8) & 0xF;
+    const unsigned vk = code & 0xFF;
+    const char* name = VkName(vk);
+    char vkBuf[16];
+    if (!name) { _snprintf_s(vkBuf, _TRUNCATE, "0x%02X", vk); name = vkBuf; }
+
+    // Build "Ctrl + Alt + Shift + Num +".
+    out[0] = '\0';
+    bool any = false;
+    auto app = [&](const char* s)
+    {
+        if (any) strncat_s(out, cap, " + ", _TRUNCATE);
+        strncat_s(out, cap, s, _TRUNCATE);
+        any = true;
+    };
+    if (mod & 0x2) app("Ctrl");
+    if (mod & 0x4) app("Alt");
+    if (mod & 0x1) app("Shift");
+    if (mod & 0x8) app("Win");
+    app(name);
+    return true;
+}
+
 /************************************************************************/
 /* this function processes wizard hot keys								*/
 /************************************************************************/
@@ -267,8 +349,24 @@ void KeyboardHook::KeyboardProcedure()
 				case HUNT_CAPTURE_SHADER:
 					if (gInfo.HuntCaptureHandler) gInfo.HuntCaptureHandler();
 					break;
+				case HUNT_MONO_CURRENT_SHADER:
+					if (gInfo.HuntMonoCurrentHandler) gInfo.HuntMonoCurrentHandler();
+					break;
+				case HUNT_TOGGLE_GRANULARITY:
+					if (gInfo.HuntToggleGranularityHandler) gInfo.HuntToggleGranularityHandler();
+					break;
 				case RELOAD_BASE_PROFILE:
 					if (gInfo.ProfileReloadHandler) gInfo.ProfileReloadHandler();
+					// 0.5.0: Ctrl+F5 now also resets stereo preset values
+					// (StereoBase / One_div_ZPS / AutoFocusEnable per preset,
+					// plus the global ConvergenceShift) back to the snapshot
+					// captured at profile-load time (ReadInputData calls
+					// SnapshotLoadedValues after merging XML). Lets a user
+					// who's been nudging Numpad +/- / Shift+/- / Alt+/-
+					// revert without restarting the game. Shader-fix reload
+					// (above) and preset reset are the two things "reload my
+					// config" naturally means.
+					gInfo.Input.ResetToLoadedValues();
 					break;
 #ifndef FINAL_RELEASE
 				case INCREASE_ZNEAR:
@@ -290,21 +388,35 @@ void KeyboardHook::KeyboardProcedure()
 					break;
 #endif
 
-				// 0.4.3: INCREASE/DECREASE_CONVERGENCE_SHIFT ungated for release.
-				// The dev-only Multiplier divisor from the pre-0.4.3 delta formula
-				// is replaced by a constant 1.0 so the hotkey keeps compiling in
-				// FINAL_RELEASE where Multiplier doesn't exist. Semantics match
-				// the per-shader ConvergenceShift from BaseProfile.xml -- additive
-				// to the preset's One_div_ZPS at render time.
+				// 0.5.0: INCREASE/DECREASE_CONVERGENCE_SHIFT step reduced 5x
+				// (/250 vs the former /50). ConvergenceShift is additive to the
+				// preset's One_div_ZPS at render time, and One_div_ZPS defaults
+				// around 0.5, so a /50 step moved ~4% per press -- too coarse
+				// for comfort tuning. /250 lands at ~0.8%, which matches the
+				// feel of the per-shader ConvergenceShift knob in BaseProfile.
 				case INCREASE_CONVERGENCE_SHIFT:
 					{
-						float delta = STEP_ONE_DIV_ZPS / 50 * m_Scale;
+						float delta = STEP_ONE_DIV_ZPS / 250 * m_Scale;
 						gInfo.Input.ConvergenceShift += delta;
 					}
 					break;
 				case DECREASE_CONVERGENCE_SHIFT:
 					{
-						float delta = STEP_ONE_DIV_ZPS / 50 * m_Scale;
+						float delta = STEP_ONE_DIV_ZPS / 250 * m_Scale;
+						gInfo.Input.ConvergenceShift -= delta;
+					}
+					break;
+				// 0.5.0: Ctrl+Alt+Num +/- -- 5x finer than the normal step
+				// for comfort trims where even the /250 step feels too coarse.
+				case INCREASE_CONVERGENCE_SHIFT_FINE:
+					{
+						float delta = STEP_ONE_DIV_ZPS / 1250 * m_Scale;
+						gInfo.Input.ConvergenceShift += delta;
+					}
+					break;
+				case DECREASE_CONVERGENCE_SHIFT_FINE:
+					{
+						float delta = STEP_ONE_DIV_ZPS / 1250 * m_Scale;
 						gInfo.Input.ConvergenceShift -= delta;
 					}
 					break;

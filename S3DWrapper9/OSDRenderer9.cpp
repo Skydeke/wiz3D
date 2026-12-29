@@ -5,6 +5,7 @@
 #include "OSDRenderer9.h"
 #include "ShaderHunter9.h"               // 0.4.1 hunt-mode OSD slot
 #include "..\S3DAPI\GlobalData.h"
+#include "..\S3DAPI\KeyboardHook.h"      // 0.4.4: FormatHotKey for the help overlay
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -297,7 +298,7 @@ bool OSDRenderer9::Init(IDirect3DDevice9* device)
     // Status slot widened to 720 to match the DX11 OSD. Pairs with the 94%
     // horizontal squeeze in DrawTextLine so the worst-case status string
     // fits without clipping.
-    if (!m_slots[(int)Slot::Status].Create(device, 720, 48))      { ReleaseAll(); m_initFailed = true; return false; }
+    if (!m_slots[(int)Slot::Status].Create(device, 1100, 48))     { ReleaseAll(); m_initFailed = true; return false; }
     if (!m_slots[(int)Slot::Fps].Create(device, 180, 36))         { ReleaseAll(); m_initFailed = true; return false; }
     if (!m_slots[(int)Slot::HotkeyHelp].Create(device, 720, 520)) { ReleaseAll(); m_initFailed = true; return false; }
     // 0.4.1 ShaderHunter DX9: two-line bottom-centre strip. Same 820x72
@@ -432,7 +433,7 @@ void OSDRenderer9::BuildHunterText(wchar_t* line1, size_t cap1,
                      s.hiddenCRC, s.drawsForHidden, s.cycleIdx, s.cycleSize);
     }
     _snwprintf_s(line2, cap2, _TRUNCATE,
-                 L"Num1 prev   Num2 next   Num3 capture   Num0 exit");
+                 L"Num1 prev   Num2 next   Num3 capture   Num4 mono-this   Ctrl+Num0 exit");
 }
 
 // 0.4.1 save-toast — bottom-right "Shader saved" / "<leaf>". Mirror of DX11.
@@ -446,46 +447,46 @@ void OSDRenderer9::BuildSaveToastText(wchar_t* line1, size_t cap1,
         line2[0] = L'\0';
         return;
     }
-    _snwprintf_s(line1, cap1, _TRUNCATE, L"Shader saved");
+    // 0.5.0: the toast slot is shared between Numpad 3 (capture) and Numpad 4
+    // (mono-this-CRC). Capture leaf is a bare "0x..._VS_...txt" filename, so
+    // the title stays "Shader saved". Mono leaf starts with "Mono " and
+    // already includes its own narrative + github pointer, so the title
+    // flips to "wiz3D Hunter" and the whole leaf goes on line 2.
+    const bool isMono = (strncmp(s.flashLeaf, "Mono ", 5) == 0);
+    _snwprintf_s(line1, cap1, _TRUNCATE, isMono ? L"wiz3D Hunter" : L"Shader saved");
     _snwprintf_s(line2, cap2, _TRUNCATE, L"%hs", s.flashLeaf);
 }
 
-// Status: "wiz3D | Preset N | Sep X% | Conv Yunits [| AutoFocus] [| EyesSwapped]"
+// Status: "wiz3D | Preset N | Sep X% | Conv ±X.XX | Screen Plane X.XX [| AutoFocus] [| EyesSwapped]"
 // Mirror of DX11 OSDRenderer::BuildStatusText -- content layer kept in sync so
 // the user sees the same strip across DX9 and DX11 StereoInjector paths.
+// 0.5.0 relabel: "Conv" now reports ConvergenceShift (the actual convergence
+// offset term); the per-preset focal-plane depth (1/One_div_ZPS) is relabeled
+// "Screen Plane" per standard stereo-rendering vocabulary (zero-parallax depth).
 void OSDRenderer9::BuildStatusText(wchar_t* out, size_t cap) const
 {
     const CameraPreset* p = gInfo.Input.GetActivePreset();
     const int presetIdx = (int)gInfo.Input.ActivePreset + 1;
-    const float sepPercent = p ? (p->StereoBase / 0.008f) : 0.f;
-    const float convUnits  = (p && p->One_div_ZPS != 0.f) ? (1.f / p->One_div_ZPS) : 0.f;
-    // Convergence at 2 decimals (see DX11 OSDRenderer::BuildStatusText).
-    // 0.4.3: ConvergenceShift (Alt+Numpad +/-) shown next to Conv when
-    // non-zero so the global comfort-shift hotkey has visible feedback.
-    wchar_t convStr[48];
-    if (gInfo.Input.ConvergenceShift != 0.0f) {
-        _snwprintf_s(convStr, _countof(convStr), _TRUNCATE,
-                     L"Conv %.2f (shift %+.2f)", convUnits, gInfo.Input.ConvergenceShift);
-    } else {
-        _snwprintf_s(convStr, _countof(convStr), _TRUNCATE, L"Conv %.2f", convUnits);
-    }
+    const float sepPercent    = p ? (p->StereoBase / 0.008f) : 0.f;
+    const float screenPlane   = (p && p->One_div_ZPS != 0.f) ? (1.f / p->One_div_ZPS) : 0.f;
+    const float convShift     = gInfo.Input.ConvergenceShift;
     const bool af = p && p->AutoFocusEnable;
     if (af && gInfo.Input.SwapEyes) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   AutoFocus   |   Eyes Swapped",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   AutoFocus   |   Eyes Swapped",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else if (af) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   AutoFocus",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   AutoFocus",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else if (gInfo.Input.SwapEyes) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   Eyes Swapped",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   Eyes Swapped",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f",
+                     presetIdx, sepPercent, convShift, screenPlane);
     }
 }
 
@@ -578,32 +579,40 @@ void OSDRenderer9::Render(IDirect3DDevice9* device, UINT bbW, UINT bbH,
         RECT title = { 20, 20, s.w - 20, 60 };
         s.DrawTextLine(L"wiz3D Hotkeys", title, m_fontHelp.font, RGB(255, 255, 255),
                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        static const wchar_t* lines[] = {
-            L"Numpad *",             L"Toggle stereo on / off",
-            L"Numpad +  /  -",       L"Separation (depth strength)",
-            L"Shift + Numpad +/-",   L"Convergence (where screen plane sits)",
-            L"Alt + Numpad +/-",     L"Convergence shift (quick comfort offset)",
-            L"Numpad 7 / 8 / 9",     L"Preset Low / Default / Strong",
-            L"Numpad /",             L"Toggle auto-focus",
-            L"Ctrl + Numpad /",      L"Toggle laser-sight crosshair",
-            L"PrtScn",               L"Stereo screenshot",
-            L"Shift + F1",           L"Toggle this hotkey list",
-            L"Ctrl + F1",            L"Toggle OSD strip + FPS",
-            // ShaderHunter cycle/capture/exit keys live on the hunter OSD
-            // line 2 while hunt mode is active; only the entry hotkey needs
-            // to appear in the global menu (user 2026-10-21 feedback).
-            L"Ctrl + 0",             L"ShaderHunter: enter / exit hunt mode",
-            L"Ctrl + F5",            L"Reload BaseProfile.xml (live)",
+        // 0.4.4: resolve each row to the user's actual binding via FormatHotKey,
+        // so TKL / remapped users see what they actually bound instead of the
+        // numpad defaults. Mirrors the DX11 + Vulkan versions.
+        struct Row { EventId a; EventId b; const wchar_t* desc; };
+        static const Row rows[] = {
+            { TOGGLE_STEREO,              (EventId)-1,                L"Toggle stereo on / off" },
+            { INCREASE_STEREOBASE,        DECREASE_STEREOBASE,        L"Separation (depth strength)" },
+            { INCREASE_ZPS,               DECREASE_ZPS,               L"Screen Plane (zero-parallax depth)" },
+            { INCREASE_CONVERGENCE_SHIFT, DECREASE_CONVERGENCE_SHIFT, L"Convergence (quick offset)" },
+            { INCREASE_CONVERGENCE_SHIFT_FINE, DECREASE_CONVERGENCE_SHIFT_FINE, L"Convergence fine (5x smaller step)" },
+            { SET_PRESET_1,               SET_PRESET_3,               L"Preset Low / Default / Strong" },
+            { TOGGLE_AUTOFOCUS,           (EventId)-1,                L"Toggle auto-focus" },
+            { TOGGLE_LASER_SIGHT,         (EventId)-1,                L"Toggle laser-sight crosshair" },
+            { SCREENSHOT,                 (EventId)-1,                L"Stereo screenshot" },
+            { TOGGLE_HOTKEY,              (EventId)-1,                L"Toggle this hotkey list" },
+            { TOGGLE_SHOW_OSD,            (EventId)-1,                L"Toggle OSD strip + FPS" },
+            { TOGGLE_SHADER_HUNT,         (EventId)-1,                L"ShaderHunter: enter / exit hunt mode" },
+            { RELOAD_BASE_PROFILE,        (EventId)-1,                L"Reload BaseProfile.xml + reset presets" },
         };
         int row = 72;
         const int rowH = 32;
         const int keyX = 32, valueX = 240;
-        for (int i = 0; i < _countof(lines); i += 2) {
+        for (const Row& r : rows) {
+            char aBuf[64] = {}, bBuf[64] = {};
+            FormatHotKey(r.a, aBuf, sizeof(aBuf));
+            if (r.b != (EventId)-1) FormatHotKey(r.b, bBuf, sizeof(bBuf));
+            wchar_t keyText[160];
+            if (bBuf[0]) _snwprintf_s(keyText, _TRUNCATE, L"%hs  /  %hs", aBuf, bBuf);
+            else         _snwprintf_s(keyText, _TRUNCATE, L"%hs", aBuf);
             RECT k = { keyX,   row, valueX - 8,  row + rowH };
             RECT v = { valueX, row, s.w - 20,    row + rowH };
-            s.DrawTextLine(lines[i],     k, m_fontHelpBody.font, RGB(180, 220, 255),
+            s.DrawTextLine(keyText, k, m_fontHelpBody.font, RGB(180, 220, 255),
                            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            s.DrawTextLine(lines[i + 1], v, m_fontHelpBody.font, RGB(230, 230, 230),
+            s.DrawTextLine(r.desc,  v, m_fontHelpBody.font, RGB(230, 230, 230),
                            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             row += rowH;
         }
@@ -662,6 +671,24 @@ void OSDRenderer9::Render(IDirect3DDevice9* device, UINT bbW, UINT bbH,
     // Save state via a state block so we can restore the game's render state.
     IDirect3DStateBlock9* sb = nullptr;
     if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) return;
+
+    // 0.4.5: force a full-backbuffer viewport. D3DFVF_XYZRHW vertices below
+    // address pixels in [0, bbW) x [0, bbH), and if the game left a smaller
+    // viewport set (common in windowed mode where the game's last viewport
+    // was its main render target smaller than the BB), those vertices get
+    // clipped and the OSD looks like it was anchored off-screen to the right
+    // (issue #50). The state block restores the game's viewport on Apply.
+    //
+    // 0.5.1 (issue #59): origin must honour the caller-supplied (originX,
+    // originY). In wide-SBS BaseStereoRenderer::DrawAutoFocus calls Render()
+    // twice on the same backbuffer -- once per eye -- with eye-local bbW/bbH
+    // and per-eye origins. XYZRHW vertices bypass viewport transform but still
+    // clip against it, so origin=(0,0) on the right-eye pass clipped every
+    // vertex whose X >= eyeW: the OSD disappeared in the right eye.
+    D3DVIEWPORT9 vp = { (DWORD)(originX < 0 ? 0 : originX),
+                        (DWORD)(originY < 0 ? 0 : originY),
+                        bbW, bbH, 0.f, 1.f };
+    device->SetViewport(&vp);
 
     // Minimal fixed-function state for alpha-blended textured quads.
     device->SetVertexShader(nullptr);

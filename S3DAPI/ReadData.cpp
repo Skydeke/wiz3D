@@ -11,9 +11,11 @@
 */
 #include "StdAfx.h"
 #include "ReadData.h"
+#include "VulkanImplicitLayer.h"        // EnsureVulkanImplicitLayerRegistered
 #include <Shlobj.h>
 #include <Shlwapi.h>
 #include "ShaderProfileData.h"
+#include "UniversalMono.h"              // ApplyUniversalMonoDefaults()
 #include "../../CommonUtils/StringUtils.h"
 #include "../../CommonUtils/CommonResourceFolders.h"
 #include "..\Shared\OutputModeNames.h"  // ResolveOutputModeName + OutputModeToLegacyDll
@@ -177,12 +179,14 @@ void ReadProfilePart1Data( TiXmlNode* node, bool print = true )
 			DEBUG_MESSAGE(_T("%s"), common::utils::to_unicode_simple(printer.CStr()).c_str() );
 		}
 #endif
-		XmlValue pValItems[] = 
+		XmlValue pValItems[] =
 		{
 			DECLARE_IVALUE(RouterType),
 			DECLARE_BVALUE(EnableStereo),
 			DECLARE_BVALUE(DisableD3D10Driver),
-			DECLARE_BVALUE(AlternativeSetFullscreenStateOrder),	
+			DECLARE_BVALUE(AlternativeSetFullscreenStateOrder),
+			// 0.5.1 Vulkan implicit-layer auto-registration (opt-in).
+			DECLARE_BVALUE(EnableAutoImplicitLayer),
 		};
 
 		for( TiXmlElement* itemElement = node->FirstChildElement(); itemElement; itemElement = itemElement->NextSiblingElement() )
@@ -596,11 +600,120 @@ void ReadProfilesRouterType()
 		// failed to parse (which would be a bigger problem anyway).
 	}
 
-	if (iz3d::resources::GetCurrentUserDirectory( szPath ))
+	// 0.4.3: UserProfile.xml now lives next to the game exe (same folder as
+	// BaseProfile.xml), replacing the %AppData%\wiz3D\ location used through
+	// 0.4.2. Benefits: per-game isolation (TinTin fixes don't leak into Crysis),
+	// discoverability (users expect profiles alongside the install), and the
+	// Numpad 4 save toast can point at a path the user can open with one
+	// alt-tab to Explorer.
+	//
+	// 0.4.4: write-permission fallback. Installs under Program Files, Steam
+	// shared libraries on a read-only drive, or anywhere the game folder's
+	// ACLs block the user's write access, can't persist UserProfile.xml next
+	// to the exe. Probe the game folder for write access once at load; if it
+	// fails, fall back to the legacy %AppData%\wiz3D\UserProfile.xml location
+	// (per-user writable by definition). The TinyXML doc's SaveFile() then
+	// uses whichever path we settled on throughout the session.
+	//
+	// Migration: if a legacy %AppData%\wiz3D\UserProfile.xml still exists and
+	// the chosen location doesn't, copy it over on first boot so the user's
+	// existing fixes are preserved.
 	{
-		PathAppend(szPath, _T("UserProfile.xml") );
-		DEBUG_MESSAGE(_T("User profile:\n"));
-		ReadProfileRouterType(szApplicationFileName, szPath, g_docUserProfiles, g_nodeUserProfile, true, 2 /*User*/);
+		TCHAR exeDir[MAX_PATH];
+		_tcscpy_s<MAX_PATH>(exeDir, gInfo.ApplicationFileName);
+		PathRemoveFileSpec(exeDir);
+		TCHAR gameFolderPath[MAX_PATH];
+		_stprintf_s<MAX_PATH>(gameFolderPath, _T("%s\\UserProfile.xml"), exeDir);
+
+		// Game-folder write-access probe: try to open the target file for
+		// writing without creating it (reveals ACL denial without littering
+		// the folder); if the file doesn't exist, probe the folder by
+		// creating + deleting a transient .wiz3D_write_probe file. Either
+		// failure path => use the AppData fallback.
+		bool gameFolderWritable = false;
+		{
+			HANDLE h = CreateFile(gameFolderPath, GENERIC_WRITE,
+			                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+			                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+			if (h != INVALID_HANDLE_VALUE)
+			{
+				gameFolderWritable = true;
+				CloseHandle(h);
+			}
+			else if (GetLastError() == ERROR_FILE_NOT_FOUND)
+			{
+				// File doesn't exist yet -- probe the parent directory.
+				TCHAR probe[MAX_PATH];
+				_stprintf_s<MAX_PATH>(probe, _T("%s\\.wiz3D_write_probe"), exeDir);
+				HANDLE hp = CreateFile(probe, GENERIC_WRITE, 0, NULL,
+				                       CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+				if (hp != INVALID_HANDLE_VALUE)
+				{
+					gameFolderWritable = true;
+					CloseHandle(hp);
+					DeleteFile(probe);
+				}
+			}
+		}
+
+		TCHAR userProfilePath[MAX_PATH];
+		if (gameFolderWritable)
+		{
+			_tcscpy_s<MAX_PATH>(userProfilePath, gameFolderPath);
+		}
+		else
+		{
+			// Fall back to %AppData%\wiz3D\UserProfile.xml. GetCurrentUserDirectory
+			// creates the wiz3D subdir if absent; if that itself fails (very
+			// unusual) fall through to the game-folder path so the error
+			// surface stays in the toast rather than a hidden no-op.
+			if (iz3d::resources::GetCurrentUserDirectory(userProfilePath))
+			{
+				PathAppend(userProfilePath, _T("UserProfile.xml"));
+				DEBUG_MESSAGE(_T("Game folder not writable; using AppData fallback: %s\n"),
+				              userProfilePath);
+			}
+			else
+			{
+				_tcscpy_s<MAX_PATH>(userProfilePath, gameFolderPath);
+				DEBUG_MESSAGE(_T("Game folder not writable and AppData unavailable; writes will fail: %s\n"),
+				              userProfilePath);
+			}
+		}
+
+		// Legacy migration: if the chosen path has no file yet but the
+		// legacy %AppData% location does, copy it over so the user's
+		// existing fixes are preserved on first boot after 0.4.3.
+		if (GetFileAttributes(userProfilePath) == INVALID_FILE_ATTRIBUTES)
+		{
+			TCHAR legacyPath[MAX_PATH];
+			if (iz3d::resources::GetCurrentUserDirectory(legacyPath))
+			{
+				PathAppend(legacyPath, _T("UserProfile.xml"));
+				// Skip the self-copy edge case when the chosen path IS the legacy path.
+				if (_tcsicmp(legacyPath, userProfilePath) != 0 &&
+				    GetFileAttributes(legacyPath) != INVALID_FILE_ATTRIBUTES)
+				{
+					// Braces matter: in FINAL_RELEASE builds DEBUG_MESSAGE expands
+					// to `if (FALSE) __noop`, which turns a bare `if ... else`
+					// around two DEBUG_MESSAGE calls into a dangling-else parse
+					// error (C2181). Always wrap in blocks.
+					if (CopyFile(legacyPath, userProfilePath, FALSE))
+					{
+						DEBUG_MESSAGE(_T("Migrated legacy UserProfile.xml: %s -> %s\n"),
+						              legacyPath, userProfilePath);
+					}
+					else
+					{
+						DEBUG_MESSAGE(_T("Legacy UserProfile.xml copy failed (err=%lu): %s\n"),
+						              GetLastError(), legacyPath);
+					}
+				}
+			}
+		}
+
+		DEBUG_MESSAGE(_T("User profile: %s\n"), userProfilePath);
+		ReadProfileRouterType(szApplicationFileName, userProfilePath, g_docUserProfiles, g_nodeUserProfile, true, 2 /*User*/);
 	}
 
 	if (gInfo.ProfileName[0] == '\0')
@@ -631,6 +744,13 @@ void ReadInputData(TiXmlNode* node)
 	pitem = item->FirstChildElement("StereoActive");
 	if (pitem)
 		QueryBoolAsInt(pitem, "Value", &gInfo.Input.StereoActive);
+	// 0.4.3: top-level ConvergenceShift (Alt+Num +/-). Pairs with the
+	// WriteInputData serialization below; absent in older UserProfile.xml
+	// files, so we read only on presence and leave the default (0.0f) in
+	// place otherwise.
+	pitem = item->FirstChildElement("ConvergenceShift");
+	if (pitem)
+		pitem->QueryFloatAttribute("Value", &gInfo.Input.ConvergenceShift);
 	const bool userProfile = (node == g_nodeUserProfile);
 	node = node->FirstChild("Presets");
 	if (node)
@@ -666,6 +786,10 @@ void ReadInputData(TiXmlNode* node)
 			}
 		}
 	}
+	// 0.5.0 preset-reset snapshot: capture the just-loaded preset values so
+	// Ctrl+F5 can restore them later (see DataInput::ResetToLoadedValues +
+	// KeyboardHook.cpp RELOAD_BASE_PROFILE dispatch).
+	gInfo.Input.SnapshotLoadedValues();
 }
 
 TiXmlNode* GetNode(const char *appFileNameUTF8, TiXmlNode* &profileNode)
@@ -719,6 +843,13 @@ void WriteInputData(DataInput* overrideInput)
 	pitem->SetAttribute("Value", overrideInput->LaserSightEnable);
 	pitem = FindOrCreateElement(node, "StereoActive");
 	pitem->SetAttribute("Value", overrideInput->StereoActive);
+	// 0.4.3: ConvergenceShift is a top-level comfort knob (Alt+Num +/-,
+	// additive to the preset's One_div_ZPS at render time). Serialized here
+	// so Ctrl+F5 reload doesn't wipe it -- see DataInput::IsChanged, which
+	// was also widened to trigger the deferred write on ConvergenceShift
+	// changes.
+	pitem = FindOrCreateElement(node, "ConvergenceShift");
+	pitem->SetDoubleAttribute("Value", overrideInput->ConvergenceShift);
 	TiXmlNode* node2 = node->FirstChild("Presets");
 	if (!node2)
 		node2 = node->InsertEndChild(TiXmlElement("Presets"));
@@ -737,6 +868,141 @@ void WriteInputData(DataInput* overrideInput)
 		pitem->SetAttribute("Value", overrideInput->Preset[i].AutoFocusEnable);
 	}
 	g_docUserProfiles->SaveFile();
+}
+
+// 0.5.0 ShaderHunter Numpad 4 handler path. Keeps the XML write inside S3DAPI
+// so the ticpp-shim-linked wrapper DLLs don't walk our plain-TinyXML nodes
+// (same reason GetOutputConfigXml exists — see its comment).
+bool SaveMonoShaderCRCToUserProfile(DWORD crc, int stage)
+{
+	if (!crc) return false;
+	if (stage != 0 && stage != 1) return false;
+
+	// Hot-apply to g_ProfileData so the stereo pipeline treats the shader
+	// as mono on the very next draw. m_Multiplier == 0 is the legacy DX9
+	// mono path (BaseStereoRenderer_Main applies it per-draw); m_bSkipStereo
+	// is the PR#31 DX11 right-eye-CB-skip path (Context11Proxy::EditRightCBs
+	// consults it). Setting both covers every pipeline.
+	ShaderProfileData& prof = (stage == 0)
+		? g_ProfileData.VSCRCData[crc]
+		: g_ProfileData.PSCRCData[crc];
+	bool addedToMap = (prof.m_Multiplier != 0.0f) || !prof.m_bSkipStereo;
+	prof.m_Multiplier = 0.0f;
+	prof.m_bSkipStereo = true;
+
+	// Persist to UserProfile.xml so the fix survives a restart.
+	if (!g_docUserProfiles)
+		return addedToMap;   // in-memory hot-apply still worked
+
+	TiXmlNode* profileNode = NULL;
+	if (!GetNode(common::utils::to_utf8(gInfo.ApplicationFileName).c_str(), profileNode)
+	    || !profileNode)
+		return addedToMap;
+
+	// Find or create the <Mono> child.
+	TiXmlElement* monoElem = profileNode->FirstChildElement("Mono");
+	if (!monoElem)
+		monoElem = profileNode->InsertEndChild(TiXmlElement("Mono"))->ToElement();
+	if (!monoElem)
+		return addedToMap;
+
+	const char* tagName = (stage == 0) ? "VertexShader" : "PixelShader";
+
+	// Dedupe: skip if the same CRC is already listed.
+	char crcText[16];
+	sprintf_s(crcText, "0x%08X", (unsigned)crc);
+	for (TiXmlElement* e = monoElem->FirstChildElement(tagName); e; e = e->NextSiblingElement(tagName))
+	{
+		const char* existing = e->Attribute("CRC");
+		if (!existing) continue;
+		DWORD existingCrc = 0;
+		if (sscanf_s(existing, "0x%x", &existingCrc) == 1 && existingCrc == crc)
+			return false;   // already in the file; map was already set too
+	}
+
+	TiXmlElement entry(tagName);
+	entry.SetAttribute("CRC", crcText);
+	monoElem->InsertEndChild(entry);
+	g_docUserProfiles->SaveFile();
+	return true;
+}
+
+bool IsMonoShaderCRCInUserProfile(DWORD crc, int stage)
+{
+	if (!crc) return false;
+	if (stage != 0 && stage != 1) return false;
+	if (!g_docUserProfiles) return false;
+
+	TiXmlNode* profileNode = NULL;
+	if (!GetNode(common::utils::to_utf8(gInfo.ApplicationFileName).c_str(), profileNode)
+	    || !profileNode)
+		return false;
+
+	TiXmlElement* monoElem = profileNode->FirstChildElement("Mono");
+	if (!monoElem) return false;
+
+	const char* tagName = (stage == 0) ? "VertexShader" : "PixelShader";
+	for (TiXmlElement* e = monoElem->FirstChildElement(tagName); e; e = e->NextSiblingElement(tagName))
+	{
+		const char* existing = e->Attribute("CRC");
+		if (!existing) continue;
+		DWORD existingCrc = 0;
+		if (sscanf_s(existing, "0x%x", &existingCrc) == 1 && existingCrc == crc)
+			return true;
+	}
+	return false;
+}
+
+bool RemoveMonoShaderCRCFromUserProfile(DWORD crc, int stage)
+{
+	if (!crc) return false;
+	if (stage != 0 && stage != 1) return false;
+
+	// Hot-revert the g_ProfileData entry so stereo renders normally again
+	// on the next draw. If the entry has no other state (nothing from
+	// BaseProfile / CommunityProfile set it), erase it entirely; otherwise
+	// just clear the mono flags and leave whatever else was there.
+	ShaderProfileDataMap& map = (stage == 0)
+		? g_ProfileData.VSCRCData
+		: g_ProfileData.PSCRCData;
+	auto it = map.find(crc);
+	if (it != map.end())
+	{
+		it->second.m_Multiplier = 1.0f;
+		it->second.m_bSkipStereo = false;
+	}
+
+	// Remove from UserProfile.xml. Dedup is already enforced on insert so at
+	// most one entry per CRC exists; we still erase_if-walk to be safe
+	// against earlier format variants.
+	if (!g_docUserProfiles) return it != map.end();   // in-memory hot-revert still worked
+
+	TiXmlNode* profileNode = NULL;
+	if (!GetNode(common::utils::to_utf8(gInfo.ApplicationFileName).c_str(), profileNode)
+	    || !profileNode)
+		return it != map.end();
+
+	TiXmlElement* monoElem = profileNode->FirstChildElement("Mono");
+	if (!monoElem) return false;
+
+	const char* tagName = (stage == 0) ? "VertexShader" : "PixelShader";
+	bool removed = false;
+	TiXmlElement* e = monoElem->FirstChildElement(tagName);
+	while (e)
+	{
+		TiXmlElement* next = e->NextSiblingElement(tagName);
+		const char* existing = e->Attribute("CRC");
+		DWORD existingCrc = 0;
+		if (existing && sscanf_s(existing, "0x%x", &existingCrc) == 1 && existingCrc == crc)
+		{
+			monoElem->RemoveChild(e);
+			removed = true;
+		}
+		e = next;
+	}
+	if (removed)
+		g_docUserProfiles->SaveFile();
+	return removed;
 }
 
 void ReadShaderData( TiXmlElement* elem, int shaderType, float fMultiplier, float fConvergenceShift );
@@ -818,7 +1084,7 @@ static void ReadFeatureEntry( TiXmlElement* itemElement )
 	// Read elsewhere: the profile match, ReadProfilePart1Data, ReadInputData, the engine include, the config's GlobalSettings.
 	static const char* const kReadElsewhere[] = { "File", "Engine", "Presets", "RouterType", "EnableStereo", "DisableD3D10Driver",
 		"AlternativeSetFullscreenStateOrder", "RenewHookMode", "DontLockMouse", "ShowWizardAtStartup", "SwapEyes",
-		"LaserSightEnable", "StereoActive" };
+		"LaserSightEnable", "StereoActive", "EnableAutoImplicitLayer" };
 	for (int i = 0; i < _countof(kReadElsewhere); i++)
 		if ( strcmp( itemElement->Value(), kReadElsewhere[i] ) == 0 )
 			return;
@@ -913,6 +1179,7 @@ void ReadProfilePart2Data(TiXmlNode* node)
 		// Per game: deferred titles need the inverse hunt, others can be hurt by it; draw-time patching changes every patch.
 		DECLARE_BVALUE(DetectInverseMatrix),
 		DECLARE_BVALUE(PatchConstantsAtDraw),
+		DECLARE_BVALUE(DisableAutoUpscale),
 		DECLARE_FVALUE(SeparationScale),
 		DECLARE_FVALUE(ScaleSeparationForSmallViewPorts),
 		DECLARE_IVALUE(SearchFrameSizeX),
@@ -998,7 +1265,151 @@ void ReadProfilePart2Data(TiXmlNode* node)
 			for ( TiXmlElement* op = itemElement->FirstChildElement(); op; op = op->NextSiblingElement() )
 			{
 				if (strcmp(op->Value(), "SkipStereo") == 0)
+				{
+					// 0.4.3: SkipStereo now cross-wrapper. DX11 reads
+					// m_bSkipStereo in Context11Proxy's EditRightCBs; DX9
+					// also sets m_Multiplier=0 so the legacy BaseStereoRenderer
+					// mono-both-eyes path fires. One XML entry, both worlds.
 					pProfile->m_bSkipStereo = true;
+					pProfile->m_Multiplier = 0.0f;
+				}
+				else if (strcmp(op->Value(), "SpriteDepth") == 0)
+				{
+					// 0.5.0 <SpriteDepth/> — XML trigger for Akshay's auto-
+					// detected sprite-depth path. See ShaderProfileData.h for
+					// the attribute meanings. All three are integer registers
+					// (not CRCs); read them from the Numpad 3 capture of the
+					// shader. -1 preserves whatever auto-detection found.
+					int wi = -1, cb = -1, reg = -1;
+					op->QueryIntAttribute("WorldInput", &wi);
+					op->QueryIntAttribute("CameraCB",   &cb);
+					op->QueryIntAttribute("CameraReg",  &reg);
+					if (wi  >= 0) pProfile->m_SpriteWorldInput = wi;
+					if (cb  >= 0) pProfile->m_SpriteCameraCB   = cb;
+					if (reg >= 0) pProfile->m_SpriteCameraReg  = reg;
+				}
+				else if (strcmp(op->Value(), "FixedDepth") == 0)
+				{
+					// 0.5.0 <FixedDepth Value="X"/> — static per-shader depth.
+					// VS only. No world-pos input needed. CAC / retro 2D use.
+					float v = 0.0f;
+					if (op->QueryFloatAttribute("Value", &v) == TIXML_SUCCESS)
+						pProfile->m_FixedDepth = v;
+				}
+				else if (strcmp(op->Value(), "DepthFromCB") == 0)
+				{
+					// 0.5.0 <DepthFromCB CB="N" OffsetBytes="M"/> — read depth
+					// live from a float in a bound CB. VS only.
+					int cb = -1, off = -1;
+					op->QueryIntAttribute("CB",          &cb);
+					op->QueryIntAttribute("OffsetBytes", &off);
+					if (cb >= 0) pProfile->m_DepthFromCB_Slot = cb;
+					if (off >= 0) pProfile->m_DepthFromCB_OffsetBytes = off;
+				}
+				else if (strcmp(op->Value(), "ShiftUV") == 0)
+				{
+					// 0.5.0 <ShiftUV OutputReg="N" Component="x|y" Amount="X"/>
+					// Shift a VS output UV register per eye. Component accepts
+					// "x" / "y" (defaults to x). VS only.
+					int reg = -1;
+					float amt = 0.0f;
+					op->QueryIntAttribute("OutputReg", &reg);
+					op->QueryFloatAttribute("Amount",   &amt);
+					if (reg >= 0) pProfile->m_ShiftUV_OutputReg = reg;
+					pProfile->m_ShiftUV_Amount = amt;
+					const char* comp = op->Attribute("Component");
+					pProfile->m_ShiftUV_Component = (comp && comp[0] == 'y') ? 1 : 0;
+				}
+				else if (strcmp(op->Value(), "ParallaxLayer") == 0)
+				{
+					// 0.5.0 <ParallaxLayer Depth="0.3" UVShift="0.004" OutputReg="N"/>
+					// Flato3D-SR style: combines FixedDepth + ShiftUV in one tag.
+					// Depth = static clip-space shift (like FixedDepth Value);
+					// UVShift = per-eye UV offset (like ShiftUV Amount);
+					// OutputReg (optional, default 1) = the UV output register;
+					// Component (optional, default x) = which UV axis to shift.
+					// Either/both of Depth / UVShift may be set; the primitive
+					// does whichever are active.
+					float depth = 0.0f, uv = 0.0f;
+					if (op->QueryFloatAttribute("Depth", &depth) == TIXML_SUCCESS)
+						pProfile->m_FixedDepth = depth;
+					if (op->QueryFloatAttribute("UVShift", &uv) == TIXML_SUCCESS)
+					{
+						pProfile->m_ShiftUV_Amount = uv;
+						int reg = 1;
+						op->QueryIntAttribute("OutputReg", &reg);
+						pProfile->m_ShiftUV_OutputReg = reg;
+						const char* comp = op->Attribute("Component");
+						pProfile->m_ShiftUV_Component = (comp && comp[0] == 'y') ? 1 : 0;
+					}
+				}
+				else if (strcmp(op->Value(), "AnimateDepth") == 0)
+				{
+					// 0.5.0 <AnimateDepth StartDepth="X" EndDepth="Y"
+					//                     ProgressCB="N" ProgressOffset="M"/>
+					// Lerps between StartDepth and EndDepth by a game-filled
+					// 0..1 progress float read from the CB. VS only.
+					float sd = 0.0f, ed = 0.0f;
+					int cb = -1, off = -1;
+					op->QueryFloatAttribute("StartDepth",      &sd);
+					op->QueryFloatAttribute("EndDepth",        &ed);
+					op->QueryIntAttribute("ProgressCB",        &cb);
+					op->QueryIntAttribute("ProgressOffset",    &off);
+					pProfile->m_AnimDepth_Start = sd;
+					pProfile->m_AnimDepth_End   = ed;
+					if (cb  >= 0) pProfile->m_AnimDepth_ProgressCB     = cb;
+					if (off >= 0) pProfile->m_AnimDepth_ProgressOffset = off;
+				}
+				else if (strcmp(op->Value(), "PerEyeTexture") == 0)
+				{
+					// 0.6.0 <PerEyeTexture Slot="N" LeftCRC="0x..." RightCRC="0x..."/>
+					// Right-eye draw substitutes the game's SRV at Slot N for
+					// the SRV whose resource hashes to RightCRC. Both texture
+					// CRCs come from Numpad 3 Draw-mode capture reports.
+					int slot = -1;
+					op->QueryIntAttribute("Slot", &slot);
+					const char* lcrc = op->Attribute("LeftCRC");
+					const char* rcrc = op->Attribute("RightCRC");
+					DWORD l = 0, r = 0;
+					if (lcrc) sscanf_s(lcrc, "0x%x", &l);
+					if (rcrc) sscanf_s(rcrc, "0x%x", &r);
+					if (slot >= 0 && l && r) {
+						pProfile->m_PerEye_Slot     = slot;
+						pProfile->m_PerEye_LeftCRC  = l;
+						pProfile->m_PerEye_RightCRC = r;
+					}
+				}
+				else if (strcmp(op->Value(), "OverrideCBValue") == 0)
+				{
+					// 0.4.3 <OverrideCBValue CB="N" OffsetBytes="M" Value="X"/>
+					// Write a float value into a game CB at a specific offset
+					// at right-eye draw time. VS only. Most common missing
+					// HelixMod primitive — override wrong stereo-related
+					// constants, disable broken-under-stereo effects by
+					// zeroing a coefficient, etc.
+					int cb = -1, off = -1;
+					float v = 0.0f;
+					op->QueryIntAttribute("CB",          &cb);
+					op->QueryIntAttribute("OffsetBytes", &off);
+					const bool hasValue =
+						(op->QueryFloatAttribute("Value", &v) == TIXML_SUCCESS);
+					if (cb >= 0) pProfile->m_OverrideCB_Slot        = cb;
+					if (off >= 0) pProfile->m_OverrideCB_OffsetBytes = off;
+					if (hasValue) pProfile->m_OverrideCB_Value       = v;
+				}
+				else if (strcmp(op->Value(), "When") == 0)
+				{
+					// 0.5.0 <When TextureCRC="0x..."/> — sub-filter. If any
+					// <When TextureCRC/> is present under this <ShaderPatch>,
+					// the primitives apply only when a draw binds a matching
+					// texture. Multiple <When TextureCRC/> entries OR together.
+					const char* tc = op->Attribute("TextureCRC");
+					if (tc) {
+						DWORD v = 0;
+						if (sscanf_s(tc, "0x%x", &v) == 1 && v)
+							pProfile->m_WhenTextureCRCs.push_back(v);
+					}
+				}
 			}
 		}
 		else if ( strcmp( itemElement->Value(), "Keys" ) == 0 )
@@ -1076,6 +1487,10 @@ bool ReadConfig(DWORD Vendor)
 void ReadProfiles()
 {
 	gInfo.Input.StereoActive = gInfo.EnableStereo;
+	// Seed universal mono defaults FIRST so BaseProfile/CommunityProfile/
+	// UserProfile entries can override on a per-game basis if any game
+	// legitimately uses a universally-mono CRC for non-UI content.
+	ApplyUniversalMonoDefaults();
 	ReadProfilePart2Data(g_nodeSystemProfile);
 	ReadProfilePart2Data(g_nodeCommunityProfile);
 	ReadProfilePart2Data(g_nodeUserProfile);
@@ -1086,6 +1501,25 @@ void ReadCurrentProfile( DWORD Vendor )
 {
 	ReadConfig(Vendor);
 	ReadProfiles();
+
+	// 0.5.1: every wrapper (DX7/8/9/10/11, HD3D, OGL, NDM, VK) funnels
+	// through ReadCurrentProfile, so this is the one spot where the
+	// Vulkan implicit-layer auto-registration fires regardless of which
+	// render API the user is playing right now. When any profile-matched
+	// game runs, we write the HKCU implicit-layer value naming the
+	// Vulkan layer JSON (searching sibling locations if the current
+	// wrapper isn't the VK one itself). The user's next Vulkan-side game
+	// then "just works" without a vulkan-1.dll proxy or cmd script.
+	//
+	// Idempotent: Ensure() is a fast registry-read no-op when the exact
+	// path is already set. Safe: only runs after a real profile match,
+	// never from a random Vulkan/DX app the wrapper happens to have
+	// loaded into.
+	if (gInfo.EnableAutoImplicitLayer &&
+		(gInfo.bMatchedInBase || gInfo.bMatchedInUser))
+	{
+		EnsureVulkanImplicitLayerRegistered();
+	}
 }
 
 void FreeProfiles()

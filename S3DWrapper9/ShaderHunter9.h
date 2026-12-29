@@ -46,6 +46,13 @@ uint32_t HunterComputeCRC32(const void* bytecode, uint32_t sizeBytes);
 // Record that a draw used these two bound shaders. 0 == stage unbound.
 void HunterNoteDraw(uint32_t vsCrc, uint32_t psCrc);
 
+// 0.4.5 issue #52: record a texture-pointer fingerprint used by the draw, so the
+// capture report (Numpad 3) can list which TextureCRC values each shader sees.
+// `stage` says whether the texture is bound to the VS or PS. Hash scheme matches
+// TextureMatchesWhenFilter so authors can round-trip values into
+// `<When TextureCRC="0x..."/>`. Called from hot gate only when HunterIsActive().
+void HunterNoteDrawTexture(uint32_t shaderCrc, HuntStage stage, uint32_t textureCrc);
+
 // Returns true if the currently hunted CRC matches either bound shader.
 // Called at every Draw*; symmetric skip keeps both eyes drawing the same
 // no-op (no left-only ghost of the hidden shader).
@@ -61,6 +68,17 @@ void HunterOnToggle();
 void HunterOnCyclePrev();
 void HunterOnCycleNext();
 void HunterOnCapture();
+// 0.5.0 Numpad 4: force the currently cycled CRC to mono-both-eyes and
+// persist a <Mono> entry to the per-user UserProfile.xml. No-op when hunt
+// mode is off or no CRC is cycled yet. Fires a 2 s OSD toast on success.
+// Toggle semantics (0.5.0 port from DX11): a second press on the same CRC
+// un-monos and removes the UserProfile entry.
+void HunterOnMonoCurrent();
+
+// 0.5.0 Numpad 5: toggle hunt granularity between CRC-level (default) and
+// Draw-level. In Draw mode, Numpad 1/2 cycles individual draw calls of the
+// currently-selected CRC within a frame. Mirror of DX11's OnToggleGranularity.
+void HunterOnToggleGranularity();
 
 // OSD read API — POD snapshot, no locks held across GDI.
 struct HunterState
@@ -71,6 +89,10 @@ struct HunterState
     uint32_t drawsForHidden;
     size_t   cycleIdx;
     size_t   cycleSize;
+    // 0.5.0 Numpad 5 granularity + draw-cycle state (mirrors DX11).
+    bool     drawGranularity;
+    size_t   drawCycleIdx;
+    size_t   drawCycleSize;
     // 0.4.1 save-toast: non-zero flashDeadline means render a "Shader
     // saved: <leaf>" toast bottom-right until the deadline. Mirrors DX11.
     uint64_t flashDeadline;

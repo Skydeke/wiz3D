@@ -1161,8 +1161,23 @@ BOOL	Renderer::SwapBuffers()
 	// user sees content whether or not a Katanga consumer is attached.
 	if (gInfo.OutputMode == OGL_OUTPUT_KATANGA && bStereo)
 	{
-		if (!m_pKatanga && !m_bKatangaTriedInit)
+		// 0.5.1: retry init when Katanga comes up later. Previously a single
+		// fallback-return pinned the renderer in SBS-only until game restart.
+		// Now we re-attempt init every 60 frames while in fallback / untried,
+		// and the probe is cheap because KatangaOGL_Initialize bails without
+		// side-effects when Katanga's setup mutex is missing. Hard failures
+		// (no DX11, no WGL_NV_DX_interop2) still return fallback forever,
+		// but a 60-frame retry on top of that is a trivial cost.
+		const bool needRetry = !m_pKatanga ||
+			(m_pKatanga && KatangaOGL_IsFallback((KatangaOGLContext*)m_pKatanga));
+		if (needRetry && (m_uKatangaRetryFrames++ % 60u) == 0u)
 		{
+			if (m_pKatanga)
+			{
+				KatangaOGLContext* kt = (KatangaOGLContext*)m_pKatanga;
+				KatangaOGL_Cleanup(&kt);
+				m_pKatanga = nullptr;
+			}
 			m_bKatangaTriedInit = TRUE;
 			KatangaOGLContext* kt = nullptr;
 			KatangaOGL_Initialize(&kt, m_hWnd, m_nWindowWidth, m_nWindowHeight);
@@ -1359,7 +1374,8 @@ BOOL	Renderer::SwapBuffers()
 			 gInfo.OutputMode == OGL_OUTPUT_HALF_TB ||
 			 gInfo.OutputMode == OGL_OUTPUT_FULL_TB ||
 			 gInfo.OutputMode == OGL_OUTPUT_KATANGA ||          // Katanga publishes above; the on-screen fallback is SBS
-			 gInfo.OutputMode == OGL_OUTPUT_3DVISION_GLASSES)   // NV3D-Lib publishes above; same SBS fallback
+			 gInfo.OutputMode == OGL_OUTPUT_3DVISION_GLASSES || // NV3D-Lib publishes above; same SBS fallback
+			 gInfo.OutputMode == OGL_OUTPUT_ZONDISION)          // Zondision drives display 3D state; on-screen output is SBS
 	{
 		// Split-screen modes: left eye to one half of the back buffer, right
 		// eye to the other. Half-vs-Full is identical compositor geometry —

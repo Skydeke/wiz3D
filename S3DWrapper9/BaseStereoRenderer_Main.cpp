@@ -167,7 +167,20 @@ HRESULT CBaseStereoRenderer::DoPresent( CBaseSwapChain* pSwapChain, HWND hDestWi
 			{
 				D3DSURFACE_DESC bbd = {};
 				leftRT->GetDesc(&bbd);
-				g_KatangaDX9.OnBackbufferReady(realDev, bbd.Width, bbd.Height, bbd.Format);
+				if (g_KatangaDX9.OnBackbufferReady(realDev, bbd.Width, bbd.Height, bbd.Format))
+				{
+					// Always-on telemetry: lets a user with DebugView capture what
+					// wiz3D is shipping without needing a debug build. Reports BB
+					// format, SBS dims, swap state and eye convention; helps
+					// separate per-consumer symptoms (Katanga.exe vs VRScreenCap).
+					char zLine[256];
+					sprintf_s(zLine, sizeof(zLine),
+						"[wiz3D] Katanga[DX9]: ready bb_fmt=%d sbs=%ux%u swap_eyes=%d convention=%s\n",
+						(int)bbd.Format, bbd.Width * 2u, bbd.Height,
+						gInfo.Input.SwapEyes ? 1 : 0,
+						gInfo.Input.SwapEyes ? "parallel" : "bo3b-cross-eyed");
+					OutputDebugStringA(zLine);
+				}
 			}
 			g_KatangaDX9.PublishFrame(realDev, leftRT, rightRT, gInfo.Input.SwapEyes != 0);
 		}
@@ -507,7 +520,17 @@ void CBaseStereoRenderer::UpdateFrameStatistic( CBaseSwapChain* pSwapChain )
 HRESULT CBaseStereoRenderer::DoReset( D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX * pFullscreenDisplayMode, bool bExMode )
 {
 	HRESULT hResult = S_OK;
-	
+
+	// 0.5.1 Katanga: KatangaProducerDX9 keeps its shared texture in
+	// D3DPOOL_DEFAULT, which the driver wipes on IDirect3DDevice9::Reset.
+	// Drop the texture pointers here (mutex + mapped file stay open) so
+	// the first OnBackbufferReady after the Reset can recreate cleanly.
+	// Without this the shared pointer goes stale and the next StretchRect
+	// into Katanga faults -- user-visible as "Katanga works until I
+	// alt-tab in FC3 then goes black." Harmless no-op when Katanga was
+	// never engaged this run.
+	g_KatangaDX9.OnResize();
+
 	if (m_bEngineStarted)
 		StopEngine();
 
@@ -1127,11 +1150,42 @@ void CBaseStereoRenderer::CheckRenderInStereoPSPipeline()
 	m_CurrentPSMultiplier *= gInfo.SeparationScale;
 }
 
+// 0.4.3 <When TextureCRC="0x..."/> sub-filter on DX9. See header. Pointer-hash
+// scheme matches DX11 (Context11Proxy_RHW.cpp) — session-stable but not cross-
+// session portable. Caller is expected to run this before consuming the
+// profile's m_Multiplier / m_ConvergenceShift.
+static uint32_t FnvHashPtr_DX9(const void* p)
+{
+	uint32_t h = 0x811c9dc5u;
+	const uint8_t* b = reinterpret_cast<const uint8_t*>(&p);
+	for (size_t i = 0; i < sizeof(void*); ++i) { h ^= b[i]; h *= 0x01000193u; }
+	return h;
+}
+
+bool CBaseStereoRenderer::TextureMatchesWhenFilter(const ShaderProfileData& p)
+{
+	if (p.m_WhenTextureCRCs.empty()) return true;   // no filter = always match
+	for (DWORD stage = 0; stage < 16; ++stage)
+	{
+		IDirect3DBaseTexture9* tex = nullptr;
+		if (SUCCEEDED(m_Direct3DDevice.GetTexture(stage, &tex)) && tex)
+		{
+			const uint32_t h = FnvHashPtr_DX9(tex);
+			tex->Release();
+			for (const DWORD want : p.m_WhenTextureCRCs)
+				if (h == (uint32_t)want) return true;
+		}
+	}
+	return false;
+}
+
 void CBaseStereoRenderer::CheckVSCRCMultiplier()
 {
-	if (!DEBUG_SKIP_CRC_CHECK && m_VSPipelineData.m_pProfile) 
+	if (!DEBUG_SKIP_CRC_CHECK && m_VSPipelineData.m_pProfile)
 	{
-		DEBUG_TRACE3(_T("ShaderCRC = 0x%X Multiplier = %f detected\n"), 
+		// 0.4.3 <When TextureCRC> sub-filter — only apply primitive if filter matches.
+		if (!TextureMatchesWhenFilter(*m_VSPipelineData.m_pProfile)) return;
+		DEBUG_TRACE3(_T("ShaderCRC = 0x%X Multiplier = %f detected\n"),
 			m_VSPipelineData.m_CurrentShaderData.CRC32, m_VSPipelineData.m_pProfile->m_Multiplier);
 		m_CurrentMeshMultiplier = m_VSPipelineData.m_pProfile->m_Multiplier;
 		m_CurrentConvergenceShift = m_VSPipelineData.m_pProfile->m_ConvergenceShift;
@@ -1140,8 +1194,10 @@ void CBaseStereoRenderer::CheckVSCRCMultiplier()
 
 void CBaseStereoRenderer::CheckPSCRCMultiplier()
 {
-	if (!DEBUG_SKIP_CRC_CHECK && m_PSPipelineData.m_pProfile) 
+	if (!DEBUG_SKIP_CRC_CHECK && m_PSPipelineData.m_pProfile)
 	{
+		// 0.4.3 <When TextureCRC> sub-filter — only apply primitive if filter matches.
+		if (!TextureMatchesWhenFilter(*m_PSPipelineData.m_pProfile)) return;
 		DEBUG_TRACE3(_T("ShaderCRC = 0x%X Multiplier = %f detected\n"), 
 			m_PSPipelineData.m_CurrentShaderData.CRC32, m_PSPipelineData.m_pProfile->m_Multiplier);
 		m_CurrentPSMultiplier = m_PSPipelineData.m_pProfile->m_Multiplier;

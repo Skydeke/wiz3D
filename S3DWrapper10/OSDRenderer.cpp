@@ -6,6 +6,7 @@
 #include "ShaderHunter.h"                 // 0.5.0 hunt-mode OSD slot
 
 #include "..\S3DAPI\GlobalData.h"
+#include "..\S3DAPI\KeyboardHook.h"       // 0.4.4: FormatHotKey for the help overlay
 
 #include <d3dcompiler.h>
 #include <stdio.h>
@@ -426,7 +427,7 @@ bool OSDRenderer::Init(ID3D11Device* device)
     // horizontal squeeze in DrawTextLine, we want enough DIB room to hold the
     // worst-case status string ("wiz3D | Preset 2 | Sep 100% | Conv 1000 units
     // [Eyes Swapped]") without clipping right-side glyphs.
-    if (!m_slots[(int)Slot::Status].Create(device, 720, 48))      { ReleaseAll(); m_initFailed = true; return false; }
+    if (!m_slots[(int)Slot::Status].Create(device, 1100, 48))     { ReleaseAll(); m_initFailed = true; return false; }
     if (!m_slots[(int)Slot::Fps].Create(device, 180, 36))         { ReleaseAll(); m_initFailed = true; return false; }
     if (!m_slots[(int)Slot::HotkeyHelp].Create(device, 720, 520)) { ReleaseAll(); m_initFailed = true; return false; }
     // 0.5.0 ShaderHunter: two-line bottom-centre strip. 820x72 fits
@@ -602,44 +603,37 @@ bool OSDRenderer::WantHotkeyHelp() const
     return gInfo.Input.ShowHotKeyOSD != 0;
 }
 
-// Status: "wiz3D | Preset N | Sep X% | Conv Yunits [(+shift)] [| AutoFocus] [| EyesSwapped]"
+// Status: "wiz3D | Preset N | Sep X% | Conv ±X.XX | Screen Plane X.XX [| AutoFocus] [| EyesSwapped]"
+// 0.5.0 relabel: "Conv" now reports ConvergenceShift (the actual convergence
+// offset term); the per-preset focal-plane depth (1/One_div_ZPS) is relabeled
+// "Screen Plane" per standard stereo-rendering vocabulary (zero-parallax depth).
+// Both values at 2 decimals -- a 4px-per-press hotkey tap on a 4K BB moves
+// each by ~0.02 units; one-decimal readout would collapse 3-4 consecutive
+// presses before showing any change.
 void OSDRenderer::BuildStatusText(wchar_t* out, size_t cap) const
 {
     const CameraPreset* p = gInfo.Input.GetActivePreset();
     const int presetIdx = (int)gInfo.Input.ActivePreset + 1;  // 1-based for user
-    const float sepPercent = p ? (p->StereoBase / 0.008f) : 0.f;  // StereoBase = percent * 0.008
-    const float convUnits  = (p && p->One_div_ZPS != 0.f) ? (1.f / p->One_div_ZPS) : 0.f;
-    // Convergence shown at 2 decimals so a 4 px-per-press hotkey tap is
-    // visible even at 4K BB where each step moves convUnits by ~0.02 units
-    // (one decimal would collapse 3-4 consecutive presses onto the same
-    // "2.0" reading before the user saw any number change).
-    // 0.4.3: Alt+Numpad +/- adjusts the global ConvergenceShift (additive
-    // to the preset's One_div_ZPS at render time). Show it next to Conv
-    // when non-zero so the user sees the hotkey do something.
-    wchar_t convStr[48];
-    if (gInfo.Input.ConvergenceShift != 0.0f) {
-        _snwprintf_s(convStr, _countof(convStr), _TRUNCATE,
-                     L"Conv %.2f (shift %+.2f)", convUnits, gInfo.Input.ConvergenceShift);
-    } else {
-        _snwprintf_s(convStr, _countof(convStr), _TRUNCATE, L"Conv %.2f", convUnits);
-    }
+    const float sepPercent  = p ? (p->StereoBase / 0.008f) : 0.f;  // StereoBase = percent * 0.008
+    const float screenPlane = (p && p->One_div_ZPS != 0.f) ? (1.f / p->One_div_ZPS) : 0.f;
+    const float convShift   = gInfo.Input.ConvergenceShift;
     const bool af = p && p->AutoFocusEnable;
     if (af && gInfo.Input.SwapEyes) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   AutoFocus   |   Eyes Swapped",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   AutoFocus   |   Eyes Swapped",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else if (af) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   AutoFocus",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   AutoFocus",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else if (gInfo.Input.SwapEyes) {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s   |   Eyes Swapped",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f   |   Eyes Swapped",
+                     presetIdx, sepPercent, convShift, screenPlane);
     } else {
         _snwprintf_s(out, cap, _TRUNCATE,
-                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   %s",
-                     presetIdx, sepPercent, convStr);
+                     L"wiz3D   |   Preset %d   |   Sep %.0f%%   |   Conv %+.2f   |   Screen Plane %.2f",
+                     presetIdx, sepPercent, convShift, screenPlane);
     }
 }
 
@@ -684,6 +678,15 @@ void OSDRenderer::BuildHunterText(wchar_t* line1, size_t cap1,
                      L"HUNT  none selected  (%zu CRCs drawn last frame)",
                      s.cycleSize);
     }
+    else if (s.drawGranularity)
+    {
+        // 0.5.0 Numpad 5: Draw-level cycle — show "draw X/Y of CRC Z".
+        _snwprintf_s(line1, cap1, _TRUNCATE,
+                     L"HUNT [Draw]  %hs:0x%08X  draw %zu/%zu  (cycle %zu/%zu)",
+                     (s.hiddenStage == HuntStage::VS ? "VS" : "PS"),
+                     s.hiddenCRC, s.drawCycleIdx, s.drawCycleSize,
+                     s.cycleIdx, s.cycleSize);
+    }
     else
     {
         _snwprintf_s(line1, cap1, _TRUNCATE,
@@ -692,7 +695,7 @@ void OSDRenderer::BuildHunterText(wchar_t* line1, size_t cap1,
                      s.hiddenCRC, s.drawsForHidden, s.cycleIdx, s.cycleSize);
     }
     _snwprintf_s(line2, cap2, _TRUNCATE,
-                 L"Num1 prev   Num2 next   Num3 capture   Num0 exit");
+                 L"Num1 prev   Num2 next   Num3 capture   Num4 mono-this   Num5 draw/CRC   Ctrl+Num0 exit");
 }
 
 // 0.4.1 save-toast: bottom-right, two lines like "Shader saved" / "<leaf>".
@@ -709,7 +712,11 @@ void OSDRenderer::BuildSaveToastText(wchar_t* line1, size_t cap1,
         line2[0] = L'\0';
         return;
     }
-    _snwprintf_s(line1, cap1, _TRUNCATE, L"Shader saved");
+    // 0.5.0: shared toast slot (Numpad 3 capture + Numpad 4 mono-this-CRC).
+    // Mono leaves a "Mono ..." prefix in flashLeaf and already carries a
+    // github pointer, so flip the title to "wiz3D Hunter" for that case.
+    const bool isMono = (strncmp(s.flashLeaf, "Mono ", 5) == 0);
+    _snwprintf_s(line1, cap1, _TRUNCATE, isMono ? L"wiz3D Hunter" : L"Shader saved");
     _snwprintf_s(line2, cap2, _TRUNCATE, L"%hs", s.flashLeaf);
 }
 
@@ -823,29 +830,41 @@ void OSDRenderer::Render(ID3D11DeviceContext* ctx,
         // making them hard to read" / "you don't need to show the shaderlog
         // shortcut keys, only the one to enter the mode, as those buttons
         // only work when you're inside the mode").
-        static const wchar_t* lines[] = {
-            L"Numpad *",             L"Toggle stereo on / off",
-            L"Numpad +  /  -",       L"Separation (depth strength)",
-            L"Shift + Numpad +/-",   L"Convergence (where screen plane sits)",
-            L"Alt + Numpad +/-",     L"Convergence shift (quick comfort offset)",
-            L"Numpad 7 / 8 / 9",     L"Preset Low / Default / Strong",
-            L"Numpad /",             L"Toggle auto-focus",
-            L"Ctrl + Numpad /",      L"Toggle laser-sight crosshair",
-            L"PrtScn",               L"Stereo screenshot",
-            L"Shift + F1",           L"Toggle this hotkey list",
-            L"Ctrl + F1",            L"Toggle OSD strip + FPS",
-            L"Ctrl + 0",             L"ShaderHunter: enter / exit hunt mode",
-            L"Ctrl + F5",            L"Reload BaseProfile.xml (live)",
+        // 0.4.4: each row resolves to the user's actual binding via FormatHotKey,
+        // so TKL / remapped users see what they actually bound instead of the
+        // numpad defaults. Pairs (a, b) print "foo / bar"; single-key rows
+        // pass (EventId)-1 for b.
+        struct Row { EventId a; EventId b; const wchar_t* desc; };
+        static const Row rows[] = {
+            { TOGGLE_STEREO,              (EventId)-1,                L"Toggle stereo on / off" },
+            { INCREASE_STEREOBASE,        DECREASE_STEREOBASE,        L"Separation (depth strength)" },
+            { INCREASE_ZPS,               DECREASE_ZPS,               L"Screen Plane (zero-parallax depth)" },
+            { INCREASE_CONVERGENCE_SHIFT, DECREASE_CONVERGENCE_SHIFT, L"Convergence (quick offset)" },
+            { INCREASE_CONVERGENCE_SHIFT_FINE, DECREASE_CONVERGENCE_SHIFT_FINE, L"Convergence fine (5x smaller step)" },
+            { SET_PRESET_1,               SET_PRESET_3,               L"Preset Low / Default / Strong" },
+            { TOGGLE_AUTOFOCUS,           (EventId)-1,                L"Toggle auto-focus" },
+            { TOGGLE_LASER_SIGHT,         (EventId)-1,                L"Toggle laser-sight crosshair" },
+            { SCREENSHOT,                 (EventId)-1,                L"Stereo screenshot" },
+            { TOGGLE_HOTKEY,              (EventId)-1,                L"Toggle this hotkey list" },
+            { TOGGLE_SHOW_OSD,            (EventId)-1,                L"Toggle OSD strip + FPS" },
+            { TOGGLE_SHADER_HUNT,         (EventId)-1,                L"ShaderHunter: enter / exit hunt mode" },
+            { RELOAD_BASE_PROFILE,        (EventId)-1,                L"Reload BaseProfile.xml + reset presets" },
         };
         int row = 72;
         const int rowH = 32;
         const int keyX = 32, valueX = 240;
-        for (int i = 0; i < _countof(lines); i += 2) {
+        for (const Row& r : rows) {
+            char aBuf[64] = {}, bBuf[64] = {};
+            FormatHotKey(r.a, aBuf, sizeof(aBuf));
+            if (r.b != (EventId)-1) FormatHotKey(r.b, bBuf, sizeof(bBuf));
+            wchar_t keyText[160];
+            if (bBuf[0]) _snwprintf_s(keyText, _TRUNCATE, L"%hs  /  %hs", aBuf, bBuf);
+            else         _snwprintf_s(keyText, _TRUNCATE, L"%hs", aBuf);
             RECT k = { keyX,   row, valueX - 8,  row + rowH };
             RECT v = { valueX, row, s.w - 20,    row + rowH };
-            s.DrawTextLine(lines[i],     k, m_fontHelpBody.font, RGB(180, 220, 255),
+            s.DrawTextLine(keyText, k, m_fontHelpBody.font, RGB(180, 220, 255),
                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            s.DrawTextLine(lines[i + 1], v, m_fontHelpBody.font, RGB(230, 230, 230),
+            s.DrawTextLine(r.desc,  v, m_fontHelpBody.font, RGB(230, 230, 230),
                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             row += rowH;
         }

@@ -243,6 +243,8 @@
     <ClCompile Include="..\S3DWrapper10\RightRecorder11.cpp" />
     <ClCompile Include="..\S3DWrapper10\GpuTimer11.cpp" />
     <ClCompile Include="..\S3DWrapper10\SpriteDepth11.cpp" />
+    <ClCompile Include="..\S3DWrapper10\FixedDepth11.cpp" />
+    <ClCompile Include="..\S3DWrapper10\ShiftUV11.cpp" />
     <ClCompile Include="..\S3DWrapper10\ShaderPatch11.cpp" />
     <ClCompile Include="..\S3DWrapper10\FeatureWholeBufferRanges.cpp" />
     <ClCompile Include="..\S3DWrapper10\FeatureVertexCameraMatrices.cpp" />
@@ -268,6 +270,7 @@
     <ClCompile Include="..\S3DWrapper10\ShaderAnalyzer11.cpp" />
     <ClCompile Include="..\S3DWrapper10\ShaderModifier11.cpp" />
     <ClCompile Include="..\S3DWrapper10\Device10Proxy.cpp" />
+    <ClCompile Include="..\S3DWrapper10\Device10Proxy_RHW.cpp" />
     <ClCompile Include="..\S3DWrapper10\Texture2D10Proxy.cpp" />
     <ClCompile Include="..\S3DWrapper10\RTV10Proxy.cpp" />
     <ClCompile Include="..\S3DWrapper10\DSV10Proxy.cpp" />

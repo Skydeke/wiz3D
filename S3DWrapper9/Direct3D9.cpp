@@ -163,6 +163,10 @@ void CDirect3D9::PrepareDevice( UINT Adapter )
 		DEBUG_MESSAGE(_T("Revision: 0x%X\n"), ident.Revision);
 	}
 
+	// ReadCurrentProfile() now also fires the Vulkan implicit-layer
+	// auto-registration (0.5.1) internally, so every wrapper that reads a
+	// profile contributes to setting up the HKCU key -- no per-wrapper
+	// wiring needed here.
 	ReadCurrentProfile(ident.VendorId);
 }
 

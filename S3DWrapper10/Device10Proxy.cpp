@@ -13,6 +13,10 @@
 #include "StereoHeuristic.h"
 #include "proxy_factory.h"     // IID_wiz3D_Device10Proxy + TryUnwrap_10 helpers
 #include "AdapterFunctions.h"  // DDILog
+#include "ShaderHunter.h"      // cycle 3: NoteDraw / ShouldSkipDraw per-draw hunt integration
+#include "../S3DAPI/GlobalData.h"       // g_ProfileData
+#include "../S3DAPI/ShaderProfileData.h"  // ShaderProfileData
+#include <cmath>
 
 #include <dxgi.h>
 #include <dxgi1_2.h>
@@ -88,6 +92,7 @@ Device10Proxy::Device10Proxy(ID3D10Device* real)
 {
     InitializeCriticalSection(&m_dxgiCacheLock);
     InitializeCriticalSection(&m_shaderProjLock);
+    InitializeCriticalSection(&m_vsTwinsLock10);
     for (UINT i = 0; i < kMaxVSCBSlots; ++i) m_boundVSCBs[i] = nullptr;
 }
 
@@ -135,8 +140,17 @@ Device10Proxy::~Device10Proxy()
         m_dxgiDeviceProxy->Release();
         m_dxgiDeviceProxy = nullptr;
     }
+    // Release DXBC-twin cache (cycle 2b).
+    for (auto& e : m_vsTwins10)
+        if (e.second.shader) e.second.shader->Release();
+    m_vsTwins10.clear();
+    if (m_twinCB10)    { m_twinCB10->Release();    m_twinCB10    = nullptr; }
+    if (m_twinSavedVS10) { m_twinSavedVS10->Release(); m_twinSavedVS10 = nullptr; }
+    if (m_twinSavedCB10) { m_twinSavedCB10->Release(); m_twinSavedCB10 = nullptr; }
+
     DeleteCriticalSection(&m_dxgiCacheLock);
     DeleteCriticalSection(&m_shaderProjLock);
+    DeleteCriticalSection(&m_vsTwinsLock10);
 }
 
 DXGIDevice10Proxy* Device10Proxy::GetOrCreateDXGIDeviceProxyAddRef()
@@ -363,7 +377,7 @@ HRESULT STDMETHODCALLTYPE Device10Proxy::CreateShaderResourceView(
 // ---------------------------------------------------------------------------
 // *SetConstantBuffers — unwrap + VS-pipeline tag (Stage 4c.1 carryover).
 // ---------------------------------------------------------------------------
-#define D3D10_CB_SET(STAGE_PREFIX, IS_VS_PIPELINE)                                          \
+#define D3D10_CB_SET(STAGE_PREFIX, IS_VS_PIPELINE, ST10_STAGE)                              \
 void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetConstantBuffers(                     \
     UINT StartSlot, UINT NumBuffers, ID3D10Buffer* const* ppConstantBuffers)                \
 {                                                                                           \
@@ -372,9 +386,12 @@ void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetConstantBuffers(         
     for (UINT i = 0; i < cap; ++i)                                                          \
     {                                                                                       \
         ID3D10Buffer* p = ppConstantBuffers ? ppConstantBuffers[i] : nullptr;               \
+        UINT slot = StartSlot + i;                                                          \
+        Buffer10Proxy* bp = p ? TryUnwrapBuffer_10(static_cast<ID3D10Resource*>(p)) : nullptr; \
+        if (slot < kMaxVSCBSlots) m_cbSlots[ST10_STAGE][slot] = bp;                         \
         if (p)                                                                              \
         {                                                                                   \
-            if (auto* bp = TryUnwrapBuffer_10(static_cast<ID3D10Resource*>(p)))             \
+            if (bp)                                                                         \
             {                                                                               \
                 if (IS_VS_PIPELINE) bp->TagVSBound();                                       \
                 raw[i] = bp->GetReal();                                                     \
@@ -401,8 +418,8 @@ void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetConstantBuffers(         
             m_real->STAGE_PREFIX##SetConstantBuffers(StartSlot, NumBuffers, rraw);          \
         });                                                                                 \
 }
-D3D10_CB_SET(PS, 0)
-D3D10_CB_SET(GS, 1)
+D3D10_CB_SET(PS, 0, ST10_PS)
+D3D10_CB_SET(GS, 1, ST10_GS)
 #undef D3D10_CB_SET
 
 // Stage 4e DX10: VS variant that ALSO snapshots m_boundVSCBs[] so
@@ -418,9 +435,12 @@ void STDMETHODCALLTYPE Device10Proxy::VSSetConstantBuffers(
         ID3D10Buffer* p = ppConstantBuffers ? ppConstantBuffers[i] : nullptr;
         UINT slot = StartSlot + i;
         if (slot < kMaxVSCBSlots) m_boundVSCBs[slot] = p;
+        // Option A per-stage CB tracking (cycle 2): mirror into m_cbSlots.
+        Buffer10Proxy* bp = p ? TryUnwrapBuffer_10(static_cast<ID3D10Resource*>(p)) : nullptr;
+        if (slot < kMaxVSCBSlots) m_cbSlots[ST10_VS][slot] = bp;
         if (p)
         {
-            if (auto* bp = TryUnwrapBuffer_10(static_cast<ID3D10Resource*>(p)))
+            if (bp)
             {
                 bp->TagVSBound();
                 raw[i] = bp->GetReal();
@@ -709,7 +729,7 @@ void STDMETHODCALLTYPE Device10Proxy::ClearDepthStencilView(
 // ---------------------------------------------------------------------------
 
 // *SetShaderResources (VS / PS / GS)
-#define D3D10_SRV_SET(STAGE_PREFIX)                                                         \
+#define D3D10_SRV_SET(STAGE_PREFIX, ST10_STAGE)                                             \
 void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetShaderResources(                     \
     UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView* const* ppShaderResourceViews)  \
 {                                                                                           \
@@ -717,8 +737,13 @@ void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetShaderResources(         
     UINT setCap = NumViews <= kMaxSRVs ? NumViews : kMaxSRVs;                               \
     bool pickRight = (m_activeEye == Eye::Right);                                           \
     for (UINT i = 0; i < setCap; ++i)                                                       \
-        rawSet[i] = UnwrapSRV10ForEye(ppShaderResourceViews ? ppShaderResourceViews[i]      \
-                                                            : nullptr, pickRight);          \
+    {                                                                                       \
+        ID3D10ShaderResourceView* pSRV = ppShaderResourceViews ? ppShaderResourceViews[i]   \
+                                                               : nullptr;                   \
+        UINT slot = StartSlot + i;                                                          \
+        if (slot < kMaxSRVSlots10) m_srvSlots[ST10_STAGE][slot] = pSRV;                     \
+        rawSet[i] = UnwrapSRV10ForEye(pSRV, pickRight);                                     \
+    }                                                                                       \
     m_real->STAGE_PREFIX##SetShaderResources(StartSlot, NumViews,                           \
         ppShaderResourceViews ? rawSet : nullptr);                                          \
     if (!m_presentHookActive) return;                                                       \
@@ -737,9 +762,9 @@ void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetShaderResources(         
             m_real->STAGE_PREFIX##SetShaderResources(StartSlot, NumViews, raw);             \
         });                                                                                 \
 }
-D3D10_SRV_SET(VS)
-D3D10_SRV_SET(PS)
-D3D10_SRV_SET(GS)
+D3D10_SRV_SET(VS, ST10_VS)
+D3D10_SRV_SET(PS, ST10_PS)
+D3D10_SRV_SET(GS, ST10_GS)
 #undef D3D10_SRV_SET
 
 // *SetSamplers
@@ -768,9 +793,13 @@ D3D10_SAMPLER_SET(GS)
 #undef D3D10_SAMPLER_SET
 
 // *SetShader (single shader, no class instances on D3D10)
-#define D3D10_SHADER_SET(STAGE_PREFIX, SHADER_TYPE)                                         \
+// Option A (cycle 2): also snapshot m_boundInfo[stage] from the analyzer cache
+// so EditRightCBs10 + primitive engine can see the bound shader's rightCBs +
+// CRC without a per-draw lookup.
+#define D3D10_SHADER_SET(STAGE_PREFIX, SHADER_TYPE, ST10_STAGE)                             \
 void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetShader(SHADER_TYPE* pShader)         \
 {                                                                                           \
+    m_boundInfo[ST10_STAGE] = pShader ? LookupShaderProjection(pShader) : nullptr;          \
     m_real->STAGE_PREFIX##SetShader(pShader);                                               \
     if (!m_presentHookActive) return;                                                       \
     ComRefHolder10 shaderRef(pShader);                                                      \
@@ -779,8 +808,8 @@ void STDMETHODCALLTYPE Device10Proxy::STAGE_PREFIX##SetShader(SHADER_TYPE* pShad
             m_real->STAGE_PREFIX##SetShader(static_cast<SHADER_TYPE*>(shaderRef.p));        \
         });                                                                                 \
 }
-D3D10_SHADER_SET(PS, ID3D10PixelShader)
-D3D10_SHADER_SET(GS, ID3D10GeometryShader)
+D3D10_SHADER_SET(PS, ID3D10PixelShader, ST10_PS)
+D3D10_SHADER_SET(GS, ID3D10GeometryShader, ST10_GS)
 #undef D3D10_SHADER_SET
 
 // Stage 4e DX10: VS variant that ALSO snapshots m_boundVS so Buffer10Proxy::
@@ -789,6 +818,7 @@ D3D10_SHADER_SET(GS, ID3D10GeometryShader)
 void STDMETHODCALLTYPE Device10Proxy::VSSetShader(ID3D10VertexShader* pShader)
 {
     m_boundVS = pShader;
+    m_boundInfo[ST10_VS] = pShader ? LookupShaderProjection(pShader) : nullptr;
     m_real->VSSetShader(pShader);
     if (!m_presentHookActive) return;
     ComRefHolder10 shaderRef(pShader);
@@ -868,23 +898,51 @@ void STDMETHODCALLTYPE Device10Proxy::OMSetDepthStencilState(
 }
 
 // Draws — pure POD captures.
+// Draws — left eye runs with the game's CBs; right-eye replay closures also
+// invoke ApplySnapshotRightCBs10 so the Option A per-draw sibling-bind path
+// fires for CBs the analyzer flagged as rightCBs on the bound shaders.
+// ShaderHunter integration (cycle 3) lives at the top of each: NoteDraw +
+// HuntMaybeCaptureFingerprint10 record the per-draw CRC + fingerprint, and
+// ShouldSkipDraw lets Hunter hide a specific CRC's draws to isolate it.
+#define WIZ3D_DX10_HUNT_PROLOGUE()                                                  \
+    const uint32_t _huntVS = m_boundInfo[ST10_VS] ? m_boundInfo[ST10_VS]->crc32 : 0;\
+    const uint32_t _huntPS = m_boundInfo[ST10_PS] ? m_boundInfo[ST10_PS]->crc32 : 0;\
+    wiz3d::ShaderHunter::NoteDraw(_huntVS, _huntPS);                                \
+    HuntMaybeCaptureFingerprint10();                                                \
+    if (wiz3d::ShaderHunter::ShouldSkipDraw(_huntVS, _huntPS)) return
+
+// Right-eye draw closure template:
+//   1. ApplySnapshotRightCBs10 -- per-draw CB sibling-bind
+//   2. BindClipSpaceShift10 -- DXBC twin primitive dispatch
+//   3. m_real->Draw*
+//   4. UnbindClipSpaceShift10 -- restore saved VS + CB if twin was bound
+#define WIZ3D_DX10_RIGHT_EYE_DRAW(REAL_CALL) \
+    ApplySnapshotRightCBs10(snap); \
+    const bool _twinBound = BindClipSpaceShift10(snap.vsInfo, snap.psInfo); \
+    REAL_CALL; \
+    if (_twinBound) UnbindClipSpaceShift10()
+
 void STDMETHODCALLTYPE Device10Proxy::Draw(UINT VertexCount, UINT StartVertexLocation)
 {
+    WIZ3D_DX10_HUNT_PROLOGUE();
     m_real->Draw(VertexCount, StartVertexLocation);
     if (!m_presentHookActive) return;
+    DrawSnapshot10 snap = CaptureDrawSnapshot10();
     m_frameCommands.emplace_back(
-        [this, VertexCount, StartVertexLocation]() {
-            m_real->Draw(VertexCount, StartVertexLocation);
+        [this, VertexCount, StartVertexLocation, snap]() {
+            WIZ3D_DX10_RIGHT_EYE_DRAW(m_real->Draw(VertexCount, StartVertexLocation));
         });
 }
 
 void STDMETHODCALLTYPE Device10Proxy::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation)
 {
+    WIZ3D_DX10_HUNT_PROLOGUE();
     m_real->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
     if (!m_presentHookActive) return;
+    DrawSnapshot10 snap = CaptureDrawSnapshot10();
     m_frameCommands.emplace_back(
-        [this, IndexCount, StartIndexLocation, BaseVertexLocation]() {
-            m_real->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
+        [this, IndexCount, StartIndexLocation, BaseVertexLocation, snap]() {
+            WIZ3D_DX10_RIGHT_EYE_DRAW(m_real->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation));
         });
 }
 
@@ -892,11 +950,14 @@ void STDMETHODCALLTYPE Device10Proxy::DrawInstanced(
     UINT VertexCountPerInstance, UINT InstanceCount,
     UINT StartVertexLocation, UINT StartInstanceLocation)
 {
+    WIZ3D_DX10_HUNT_PROLOGUE();
     m_real->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
     if (!m_presentHookActive) return;
+    DrawSnapshot10 snap = CaptureDrawSnapshot10();
     m_frameCommands.emplace_back(
-        [this, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation]() {
-            m_real->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+        [this, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation, snap]() {
+            WIZ3D_DX10_RIGHT_EYE_DRAW(
+                m_real->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation));
         });
 }
 
@@ -904,29 +965,58 @@ void STDMETHODCALLTYPE Device10Proxy::DrawIndexedInstanced(
     UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
     INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+    WIZ3D_DX10_HUNT_PROLOGUE();
     m_real->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
                                   BaseVertexLocation, StartInstanceLocation);
     if (!m_presentHookActive) return;
+    DrawSnapshot10 snap = CaptureDrawSnapshot10();
     m_frameCommands.emplace_back(
         [this, IndexCountPerInstance, InstanceCount, StartIndexLocation,
-         BaseVertexLocation, StartInstanceLocation]() {
-            m_real->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
-                                          BaseVertexLocation, StartInstanceLocation);
+         BaseVertexLocation, StartInstanceLocation, snap]() {
+            WIZ3D_DX10_RIGHT_EYE_DRAW(
+                m_real->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
+                                              BaseVertexLocation, StartInstanceLocation));
         });
 }
 
 void STDMETHODCALLTYPE Device10Proxy::DrawAuto()
 {
+    WIZ3D_DX10_HUNT_PROLOGUE();
     m_real->DrawAuto();
     if (!m_presentHookActive) return;
-    m_frameCommands.emplace_back([this]() { m_real->DrawAuto(); });
+    DrawSnapshot10 snap = CaptureDrawSnapshot10();
+    m_frameCommands.emplace_back([this, snap]() {
+        WIZ3D_DX10_RIGHT_EYE_DRAW(m_real->DrawAuto());
+    });
 }
+#undef WIZ3D_DX10_HUNT_PROLOGUE
+#undef WIZ3D_DX10_RIGHT_EYE_DRAW
 
 // Stage 4e DX10: shader-create methods now run the DXBC analyzer + cache
 // per-shader projection-matrix info. DX10 bytecode is SHDR (SM4) — the
 // shared analyzer in ShaderAnalyzer11 already tries SHEX first then falls
 // back to SHDR, so the same call works.
 namespace {
+
+// Cycle 2b: check whether the shader's CRC is primitive-tagged in the loaded
+// profile (BaseProfile.xml / UserProfile.xml). If yes, keep the DXBC bytecode
+// so Device10Proxy_RHW.cpp's twin compiler has something to work from at
+// right-eye draw time.
+static bool ShaderCRCHasPrimitive10(DWORD crc, bool isVS)
+{
+    const auto& table = isVS ? g_ProfileData.VSCRCData : g_ProfileData.PSCRCData;
+    auto it = table.find(crc);
+    if (it == table.end()) return false;
+    const ShaderProfileData& p = it->second;
+    if (p.m_bSkipStereo) return true;
+    if (!std::isnan(p.m_FixedDepth)) return true;
+    if (p.m_DepthFromCB_Slot >= 0) return true;
+    if (!std::isnan(p.m_AnimDepth_Start)) return true;
+    if (p.m_ShiftUV_OutputReg >= 0) return true;
+    if (p.m_PerEye_Slot >= 0) return true;
+    if (p.m_OverrideCB_Slot >= 0) return true;
+    return false;
+}
 
 template<typename TShader>
 HRESULT AnalyzeAndCreate10(const char* tag, Device10Proxy* self,
@@ -936,11 +1026,37 @@ HRESULT AnalyzeAndCreate10(const char* tag, Device10Proxy* self,
     HRESULT hr = createReal(pBytecode, byteLength, ppShader);
     if (FAILED(hr) || !ppShader || !*ppShader) return hr;
     ShaderAnalysis11Result info;
-    if (AnalyzeShader11(pBytecode, byteLength, info) && !info.projection.matrixData.cb.empty())
+    const bool analyzed = AnalyzeShader11(pBytecode, byteLength, info);
+
+    // Cycle 2b: retain bytecode for CRCs that have primitive-tagged profile
+    // entries. The DXBC-twin compiler in Device10Proxy_RHW.cpp (BindFixedDepth10
+    // etc.) feeds PatchShader + m_real->CreateVertexShader from this.
+    const bool isVS = !strcmp(tag, "Vertex");
+    const bool isPS = !strcmp(tag, "Pixel");
+    const bool primitiveTagged = (isVS && ShaderCRCHasPrimitive10(info.crc32, true))
+                              || (isPS && ShaderCRCHasPrimitive10(info.crc32, false));
+    if (pBytecode && byteLength && primitiveTagged)
     {
-        DDILog("  Device10Proxy::Create%sShader: CRC=0x%08lX shader=%p matrices in %u CB(s)\n",
+        info.bytecode = std::make_shared<const std::vector<BYTE>>(
+            (const BYTE*)pBytecode, (const BYTE*)pBytecode + byteLength);
+        info.keepCode = true;
+    }
+
+    if (analyzed && !info.projection.matrixData.cb.empty())
+    {
+        DDILog("  Device10Proxy::Create%sShader: CRC=0x%08lX shader=%p matrices in %u CB(s)%s\n",
                tag, info.crc32, *ppShader,
-               (unsigned)info.projection.matrixData.cb.size());
+               (unsigned)info.projection.matrixData.cb.size(),
+               primitiveTagged ? " [primitive-tagged, keeping bytecode]" : "");
+        self->StoreShaderProjection(*ppShader, info);
+    }
+    else if (primitiveTagged || info.crc32)
+    {
+        // Even without projection matrices, store if primitive-tagged so the
+        // twin compiler can reach the bytecode.
+        DDILog("  Device10Proxy::Create%sShader: CRC=0x%08lX shader=%p (parsed=%d)%s\n",
+               tag, info.crc32, *ppShader, (int)info.parsed,
+               primitiveTagged ? " [primitive-tagged, keeping bytecode]" : "");
         self->StoreShaderProjection(*ppShader, info);
     }
     else

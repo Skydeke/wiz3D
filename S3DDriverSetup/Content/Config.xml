@@ -49,7 +49,7 @@
 		<!-- 12 == "Katanga"          Produces a shared wide-SBS DX11 texture for bo3b's Katanga external -->
 		<!--                          stereo viewer (standalone process). Launch Katanga separately before -->
 		<!--                          starting the wrapped game; it picks up the shared handle automatically. -->
-		<!-- 13 == "Nvidia3DOutput"   Frame-sequential shutter glasses driven through the NVSTUSB -->
+		<!-- 14 == "Nvidia3DOutput"   Frame-sequential shutter glasses driven through the NVSTUSB -->
 		<!--                          shared-memory emitter (nvstereo3d host helper). Start the helper -->
 		<!--                          before the game. Also selectable via <OutputMethodDll>. -->
 		<OutputMode Value="SRWeave"/>   <!-- or "1" / "9" / "Nvidia3DOutput" / etc. -->
@@ -217,6 +217,19 @@
 		<EnableStereo Value="1"/>
 		<!-- endif -->
 		<DisableD3D10Driver Value="0"/>
+		<!-- 0.5.1: When 1, wiz3D registers itself as a per-user Vulkan implicit
+		     layer the first time a profile-matched game loads it. From then on,
+		     every Vulkan app the user runs picks up the layer automatically,
+		     without a vulkan-1.dll proxy in the game folder or a launch script
+		     setting VK_ADD_LAYER_PATH and VK_LOADER_LAYERS_ENABLE by hand.
+		     This fixes the UX for native-port hosts (Longshot, RPCS3, KytyPS5,
+		     Triforce) that load vulkan-1.dll only from the Windows folder.
+		     HKCU scope (no admin, this user only). Safety: the layer only does
+		     stereo work for profile-matched games when this is on -- Vulkan
+		     apps without a BaseProfile.xml / UserProfile.xml entry run as
+		     passthrough, so turning this on is safe for all your Vulkan apps.
+		     Set 0 to opt out. -->
+		<EnableAutoImplicitLayer Value="1"/>
 		<AlternativeSetFullscreenStateOrder Value="0"/>
 
 		<ShowFPS Value="0"/>
@@ -400,7 +413,11 @@
 			<!-- Default: 623 Ctrl + Num / -->
 			<ToggleLaserSight Key="623"/>
 			<!-- Default: 44 PrntScr / -->
-			<Screenshot Key="44"/>
+			<!-- 0.4.3 (issue #49): moved off PrtScn (code 44) to Ctrl+F12
+			     (code 635). PrtScn gets stolen by Steam / Windows Shift+S /
+			     Afterburner for many users. Ctrl+F12 is uncommon-enough
+			     to avoid conflicts. -->
+			<Screenshot Key="635"/>
 			<!-- Default: 362 Shift * -->
 			<ToggleWizard Key="362"/>
 			<!-- Default: 122 F11-->

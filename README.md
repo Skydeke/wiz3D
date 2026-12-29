@@ -4,11 +4,9 @@ A universal stereoscopic 3D wrapper for DirectX 7-11, OpenGL, AMD HD3D, and Nvid
 
 **iZ3D** meant "**I** See 3D", so **wiz3D** means "**We** See 3D"
 
+<img width="11520" height="2160" alt="Red_Dead_Redemption_2_0000(1)" src="https://github.com/user-attachments/assets/6593370e-d8be-4bcb-8d3f-350826ca20d1" />
 <img width="5760" height="1080" alt="vlcsnap-2026-04-05-21h46m56s809_Parralel _and_Cross" src="https://github.com/user-attachments/assets/b8d2c574-2962-4bfa-b15d-380956552a32" />
 <img width="5760" height="1080" alt="vlcsnap-2026-04-03-22h37m17s146_Parralel _and_Cross" src="https://github.com/user-attachments/assets/89859e2f-915f-499f-a307-b8738d0e561f" />
-<img width="5760" height="1080" alt="Screenshot 2026-03-26 190057_Parralel _and_Cross" src="https://github.com/user-attachments/assets/493f2e32-1c3b-42c6-984d-ef9eacf96620" />
-
----
 
 ## What Is This?
 wiz3D is an open-source stereoscopic 3D wrapper that hooks into DirectX, OpenGL, and AMD HD3D native and Nvidia 3D Vision games to generate real-time stereo 3D output (Half Side-by-Side, Anaglyph, Simulated Reality, etc.) without requiring kernel drivers or proprietary hardware or software.
@@ -16,6 +14,10 @@ wiz3D is an open-source stereoscopic 3D wrapper that hooks into DirectX, OpenGL,
 iZ3D was a commercial product (~2002–2010) and one of the pioneers in modding games for stereoscopic 3D using kernel-level driver injection. The original developers kindly open-sourced the code under the MIT license, hosted by [bo3b/iZ3D](https://github.com/bo3b/iZ3D).
 
 This project modernises that source code, replaces kernel-level hooks with a proxy DLL loader, and expands the scope to re-enable stereoscopic 3D in games that have native AMD HD3D and Nvidia 3D Vision support.
+
+### Licence
+
+wiz3D is distributed under the [GNU Lesser General Public License v2.1](LICENSE). The original iZ3D code inherited via [bo3b/iZ3D](https://github.com/bo3b/iZ3D) is MIT-licensed; its licence text ships alongside the LGPL as [`LICENSE-iZ3D.txt`](LICENSE-iZ3D.txt). Bundled third-party libraries are attributed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt). Modifications and the full project history live in this repository.
 
 ### Credits & Acknowledgements
 wiz3D stands on the shoulders of some incredible people and projects. Huge thanks to:
@@ -32,11 +34,12 @@ wiz3D stands on the shoulders of some incredible people and projects. Huge thank
 * **AMD HD3D:** ✅ **Mostly Working!** HD3D games render stereo internally; the proxy enables rendering, captures the quad-buffer output and displays it using modern stereo-3D formats. Currently Half SBS / Half TAB work for about half the games; the rest still need output work. Deus Ex: Human Revolution + Director's Cut fixed in 0.4.0.
 * **OpenGL Quad-Buffer Stereo:** ✅ **Partially Working.** Captures native OpenGL quad-buffer stereo output (`PFD_STEREO` / `GL_BACK_LEFT/RIGHT`) from games that produce it (id Tech 3/4, CAD, flight sims) and displays it in modern stereo formats. 0.4.0 migrates OpenGL to the unified OutputMode naming (SR Weave default where supported). Does not inject stereo into mono OpenGL games, that's a separate project planned for a later release.
 * **DirectX 11:** ✅ **Mostly Working!** _(new in 0.4.0)_ Full DX11 COM-wrap pipeline, devices, deferred contexts, DXGI 1.2+ factories, DXBC analyser with per-shader view-projection capture, draw-time constant patching, HUD at scene depth, stereo scissors, deferred-light + decal + fog + screen-ray cameras, compute/UAV eye duplication, 3D Vision stereo texel for GameWorks ShadowLib. Per-game profiles ship for Battlefield 3, Battlefield Hardline, BioShock Infinite, Far Cry 3, Far Cry 4, Grand Theft Auto V (Legacy), Mass Effect: Andromeda, Mass Effect Legendary Edition, Max Payne 3, Metro Redux, NieR:Automata, Ryse: Son of Rome, Star Wars Jedi: Fallen Order and What Remains of Edith Finch.
+* **Vulkan:** ✅ **Working on the tested titles.** An explicit Vulkan layer (`S3DWrapperVK.dll`) loaded through a `vulkan-1.dll` proxy: every pass is replayed for the right eye, vertex shaders are shifted, camera constants and screen-space shaders are patched per profile, DLSS gets a right-eye twin and DLSS Frame Generation carries both eyes in one image. Output is SR Weave or Half SBS; the DX9/DX11 on-screen display, hotkeys and stereo screenshot work. Profiles ship for Red Dead Redemption 2, DOOM (2016), DOOM Eternal, Wolfenstein II, Wolfenstein: Youngblood, No Man's Sky, Cemu, Ryubing, Lichii, RPCS3, KytyPS5 and ten PS4-era native ports (Astro Bot, Bloodborne, Shadow of the Colossus, Uncharted, The Last Guardian, inFAMOUS Second Son, God of War III, DriveClub, Gran Turismo Sport, Gravity Rush Remastered). Some emulators need a launch script or a settings change: see [the Vulkan page](wiki/API-Vulkan.md). Vulkan ships **x64 only** — the only known shipped x86 Vulkan Windows title is The Talos Principle's 2016 x86 Vulkan build; if you want stereo there, use the game's **DX11 renderer** instead (fully supported through wiz3D's DX11 path).
 * **DirectX 10:** ⚠️ **In Progress.** The DX10 vendor proxy was revived for 0.4.0 (SR stub + Win11 SDK fix) and builds again, but the DX10 analyser coverage is minimal, DX10 inherits DX11 scaffolding but no per-game profiles currently work. Testing DX10 titles is one of the biggest open contribution areas.
 * **DirectX 9:** ✅ **Mostly Working!** `d3d9.dll` proxy loader works. Left 4 Dead 2 and many others run in full stereo 3D; profile system loads shader fixes and stereo settings for every originally-supported iZ3D game. Modern OSD + laser-sight crosshair ported from DX11 in 0.4.0.
 * **DirectX 8:** ✅ **Partially Working.** Wrapper that converts DX8 to use the DX9 stereoisation path. Known-good on a handful of titles, needs broader coverage.
 * **DirectX 7:** ⚠️ **In Progress.** Wrapper that converts DX7 to use the DX9 stereoisation path. DX7→DX9 conversion is working, present for testing.
-* **Nvidia 3D Vision 'Automatic Mode':** ✅ **Partially Working.** Games that relied on NVIDIA's driver stereo injection, the ones listed have 3D Vision in-game settings, shader fixes and config options. wiz3D's stereo injector replaces the driver path, with the aim of letting those shader fixes and separation/convergence sliders apply to wiz3D's output. In 0.4.0 the NVAPI stereo bridge extends to DX11, so convergence and separation sliders now hook up via `NvAPI_Stereo_SetConvergence`/`SetSeparation` on both DX9 and DX11.
+* **Nvidia 3D Vision 'Automatic-Aware':** ✅ **Partially Working.** Games that relied on NVIDIA's driver stereo injection, but communicated wuth 3D Vision via in-game settings, shader fixes and config options. Wiz3D's stereo injector replaces the driver path, with the aim of letting those shader fixes and separation/convergence sliders apply to wiz3D's output. In 0.4.0 the NVAPI stereo bridge extends to DX11, so convergence and separation sliders now hook up via `NvAPI_Stereo_SetConvergence`/`SetSeparation` on both DX9 and DX11.
 
 ---
 
@@ -142,6 +145,37 @@ Games that render stereoscopic 3D themselves and display that via 3D Vision's 'D
 | World of Padman | `OpenGL-Quad-Buffer-Stereo/32-bit` | Untested | Check [3D/VR Compatibility Database](https://airtable.com/appByPZJsOQSVGDID/shrAfMuGs1IOIEpRT?uMgeK=rec5wq4OBzfTqGSJq) to enable the game's native stereo 3D. |
 | Wrath: Aeon of Ruin | `OpenGL-Quad-Buffer-Stereo/32-bit` | Untested | Check [3D/VR Compatibility Database](https://airtable.com/appByPZJsOQSVGDID/shrAfMuGs1IOIEpRT?uMgeK=recVVJQxrjuGFbsxA) to enable the game's native stereo 3D. |
 
+### Vulkan Games
+
+64-bit only. Copy the contents of `Stereo-Injector/Vulkan/64-bit` next to the `.exe` that runs the game (for ports started by a launcher, that is the `bin` or `out` subfolder). Do not run the game as administrator. Tested versions, launch scripts, the Demon's Souls 3D shader precompile and the DLSS / Frame Generation / FSR table are on [the Vulkan page](wiki/API-Vulkan.md).
+
+| Game | Host | Install Path | Testing | Notes |
+|------|------|--------------|---------|-------|
+| Red Dead Redemption 2 | PC | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Graphics API: Vulkan. DLSS works. |
+| DOOM (2016) | PC | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Graphics API: Vulkan (`DOOMx64vk.exe`). |
+| DOOM Eternal | PC | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Turn "Present From Compute" off in the video settings. DLSS works. |
+| Wolfenstein II: The New Colossus | PC (Xbox app 1.5.0.0) | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | SR Weave only: the game presents from a compute queue, so Half SBS shows the left eye and the on-screen display is not drawn. |
+| Wolfenstein: Youngblood | PC | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Graphics API: Vulkan (`Youngblood_x64vk.exe`). idTech 6.5 sibling of The New Colossus. |
+| No Man's Sky | PC (Xbox app 7.16.0.0) | `Stereo-Injector/Vulkan/64-bit` in `Content\Binaries` | ✅ Working | Replaces the game's own `vulkan-1.dll`: keep a backup, and copy ours again after a game update. DLAA works. |
+| The Legend of Zelda: Breath of the Wild | Cemu 1.22.7 | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Graphics API: Vulkan. |
+| The Legend of Zelda: Tears of the Kingdom | Ryubing 1.3.3 | `Stereo-Injector/Vulkan/64-bit` | ✅ Working |  |
+| Ocarina of Time Remake | Lichii build-316 | `Stereo-Injector/Vulkan/64-bit` | ✅ Working |  |
+| Ocarina of Time Remake | Triforce 0.9.1, Longshot (native ports) | `Stereo-Injector/Vulkan/64-bit` without `vulkan-1.dll` | ✅ Working | Both use the system loader only: start them with the scripts on the Vulkan page. DLSS works. |
+| Donkey Kong Bananza | Lichii build-316 | `Stereo-Injector/Vulkan/64-bit` | ⚠️ Partial | Artefacts in the tutorial video windows. |
+| Mario Kart World | Lichii build-316 | `Stereo-Injector/Vulkan/64-bit` | ⚠️ Partial | The shadows under the vehicles are wrong. |
+| Gran Turismo 5 / 6, Killzone 2 / 3 / HD | RPCS3 0.0.43 | `Stereo-Injector/Vulkan/64-bit` without `vulkan-1.dll` | ✅ Working | RPCS3 refuses the proxy: start it with the script on the Vulkan page. |
+| Demon's Souls | KytyPS5 v20261102 | `Stereo-Injector/Vulkan/64-bit` without `vulkan-1.dll`, in `<KytyPS5>\wiz3D` | ✅ Working | Needs the `launch.json` lines and the 3D shader precompile on the Vulkan page. DLSS and Frame Generation work. |
+| Astro Bot | AstroHybrid 1.2.33 (native port) | `Stereo-Injector/Vulkan/64-bit` in `Build\RunHybrid` | ✅ Working | Needs a page file that can grow to 32 GB or more. DLSS and Frame Generation work. |
+| Bloodborne | bbport (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `bin` | ✅ Working | DLSS and Frame Generation work. |
+| Shadow of the Colossus | SotC-PC 0.75 (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `bin` | ✅ Working | Turn the atmospheric fog effect off in the launcher. DLSS and Frame Generation work. |
+| Uncharted: The Nathan Drake Collection | uncharted-windows (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `bin` | ✅ Working | FSR works. |
+| The Last Guardian | tlg_pc v2026.11.14 (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `out` | ✅ Working | Replaces the port's own `vulkan-1.dll`: keep a backup. FSR works. |
+| inFAMOUS Second Son | PS4 port v2026.10.28 | `Stereo-Injector/Vulkan/64-bit` in `out` | ✅ Working with FSR | Replaces the port's own `vulkan-1.dll`. No stereo with the DLSS upscaler. |
+| God of War III | SpartanPort (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `bin` | ✅ Working | `settings.json`: `"pipeline_binary_cache": false`. |
+| DriveClub | driveclub-recomp 0.2.5 (PS4 port) | `Stereo-Injector/Vulkan/64-bit` in `runtime` | ✅ Working | DLAA works. |
+| Gran Turismo Sport | RyGT prerelease 2026-10-29 | `Stereo-Injector/Vulkan/64-bit` | ✅ Working |  |
+| Gravity Rush Remastered | shadPS4 (PS4 port) | `Stereo-Injector/Vulkan/64-bit` | ✅ Working | Community-reported working. |
+
 ### DirectX 10 / 11 Games
 
 DirectX 11 titles use the full 0.4.0 Stereo-Injector COM-wrap pipeline. DirectX 10 titles use the same wrapper but with minimal analyser coverage, they're listed here for testing.
@@ -167,6 +201,7 @@ DirectX 11 titles use the full 0.4.0 Stereo-Injector COM-wrap pipeline. DirectX 
 | Far Cry 2 | `Stereo-Injector/DX10-11/32-bit` | ✓ | Untested |  |
 | Far Cry 3 | `Stereo-Injector/DX10-11/32-bit` | ✕ | ✅ Working | DX11 only. Fullscreen or windowed recommended over borderless. |
 | Far Cry 4 | `Stereo-Injector/DX10-11/64-bit` | ✕ | ✅ Working |  |
+| Fallout Shelter | `Stereo-Injector/DX10-11/64-bit` | ✕ | ✅ Working | Unity engine. UI mono via universal UI-Default handler (0x449010EA PS). |
 | F.E.A.R. 3 | `Stereo-Injector/DX10-11/32-bit` | ✓ | Untested |  |
 | Gears of War | `Stereo-Injector/DX10-11/32-bit` | ✓ | Untested |  |
 | Homefront | `Stereo-Injector/DX10-11/32-bit` | ✓ | Untested |  |
@@ -242,6 +277,7 @@ DirectX 11 titles use the full 0.4.0 Stereo-Injector COM-wrap pipeline. DirectX 
 | Call of Duty 4: Modern Warfare (2007) | `Stereo-Injector/DX9/32-bit` | ✓ | Untested |  |
 | Call of Duty: Modern Warfare 2 | `Stereo-Injector/DX9/32-bit` | ✓ | Untested |  |
 | Cars | `Stereo-Injector/DX9/32-bit` | ✓ | Untested |  |
+| Castlevania Anniversary Collection | `Stereo-Injector/DX9/32-bit` | ✕ | ⚠️ Partial | Collection runs stereo but inner emulated games render on a single plane (flat 2D). Needs a 2D-to-3D parallax primitive (planned 0.6.0+). |
 | Castlevania: Lords of Shadow 2 | `Stereo-Injector/DX9/32-bit` | ✕ | ✅ Mostly Working | Needs shadow shader fix. |
 | Chromadrome 2 | `Stereo-Injector/DX9/32-bit` | ✓ | Untested |  |
 | Command & Conquer 3: Tiberium Wars | `Stereo-Injector/DX9/32-bit` | ✓ | ✅ Working | Place in `/RetailExe/1.10`. Game crashes when changing settings. |
@@ -486,7 +522,7 @@ DirectX 11 titles use the full 0.4.0 Stereo-Injector COM-wrap pipeline. DirectX 
 
 - **Excluded (Online Ban Risk):** *Empire Earth II*, *Freelancer*, *GTR - FIA GT Racing Game*, *NASCAR Racing 2003 Season*, *Tom Clancy's Rainbow Six 3: Raven Shield*. <sub>(Active community servers with stringent anti-cheat)</sub>
 
-### Nvidia 3D Vision "Automatic Mode" Games 
+### Nvidia 3D Vision "Automatic-Aware" Games 
 Games that used 3D Vision "Automatic Mode" driver stereo injection, but communicate with 3D Vision via in-game settings, built-in shader fixes, or config options. For our release, these use wiz3D's stereo injector instead, with the aim of making any shader fixes and separation/convergence sliders compatible with our injector. 0.4.0 wires the NVAPI stereo bridge on DX9 and DX11, so in-game sliders now move wiz3D's own stereo state.
 
 | Game | Install Path | iZ3D Profile | Testing | Notes |
@@ -520,6 +556,7 @@ Games that used 3D Vision "Automatic Mode" driver stereo injection, but communic
 | Metro 2033 | `Stereo-Injector/DX10-11/32-bit` | ✓ | ✅ Mostly Working | Can't see weapon in hand. |
 | Metro: Last Light | `Stereo-Injector/DX10-11/32-bit` | ✕ | Untested | Lists 3D Vision support in [Official PC Requirements](https://www.reddit.com/r/Games/comments/1cjh4l/metro_last_light_official_pc_requirements/). |
 | [Orbiter Space Flight Simulator](https://github.com/orbitersim/orbiter) | `Stereo-Injector/DX9/64-bit` | ✕ | Untested | `Stereoscopic 3D` in settings. |
+| Resident Evil 4 (2005) | `Stereo-Injector/DX9/32-bit` | ✕ | ✅ Working | Pre-rendered FMV intro renders black (fine once in-game). Known XAudio2 shutdown-race on Alt-F4 is now filtered. |
 | Resident Evil 5 | `Stereo-Injector/DX9/32-bit` | ✓ | ✅ Working | `Stereo=ON` in `config.ini`.<br>DX9 only on Steam, only tested DX9. |
 | Resident Evil 6 | `Stereo-Injector/DX9/32-bit` | ✕ | ✅ Working | `Stereo=ON` in `config.ini`. Might need shader fix. |
 | rFactor 2 | `Stereo-Injector/DX9/64-bit` | ✕ | Untested | Use Single-player only. |
@@ -534,6 +571,32 @@ Games that used 3D Vision "Automatic Mode" driver stereo injection, but communic
 - **Excluded (Native AMD HD3D):** *Battlefield 3*, *DiRT 2*, *DiRT 3*, *DiRT Showdown*, *DiRT Rally*, *GRID 2*, *GRID Autosport*, *Tomb Raider (2013)*. 
 - **Excluded (Online Ban Risk):** *Aion: The Tower of Eternity*, *Diablo III*, *Hawken*, *Pirate101*, *Rusty Hearts*, *Wizard101*, *StarCraft II*.
 - **Excluded (Demo or Benchmark):** *Aliens vs. Triangles*, *Endless City*, *Stone Giant*, *Supersonic Sled*, *Passion Leads Army Benchmark*, *Unigine: Heaven Benchmark*.
+
+---
+
+## Supported Output Formats
+
+Pick an output in `wiz3D_Config.xml` by name or number — both parse (`<OutputMode Value="SRWeave"/>` or `<OutputMode Value="9"/>`). Every wrapper (DX7, DX8, DX9, DX10/11, OpenGL-QB, HD3D, 3D-Vision-Direct) exposes the same enum from 0.5.0 onward.
+
+| Mode | Name | What it does | Hardware / software needed |
+| ---: | --- | --- | --- |
+| 0 | `iZ3D` | iZ3D dual-panel (legacy) | iZ3D hardware; modern wrappers fall back to Half SBS |
+| 1 | `HalfSBS` | Half Side-by-Side (default) | Any stereo panel / TV with SBS input |
+| 2 | `FullSBS` | Full Side-by-Side | Stereo displays expecting full-width per eye |
+| 3 | `HalfTAB` | Half Top-and-Bottom | TVs with "Over/Under" stereo input |
+| 4 | `FullTAB` | Full Top-and-Bottom | Full-resolution per eye, stacked |
+| 5 | `Anaglyph` | Red/Cyan Dubois | Any monitor + red/cyan glasses |
+| 6 | `RowIL` | Row interleaved | Passive 3D TVs (LG Cinema 3D etc.) |
+| 7 | `ColumnIL` | Column interleaved | Lenticular / column-interleaved displays |
+| 8 | `Checker` | Checkerboard | DLP-Link projectors |
+| 9 | `SRWeave` | Simulated Reality weave | Leia / Samsung Odyssey 3D / other SR panels — ships `SimulatedRealityWeaveOutput.dll` + LeiaSR runtime |
+| 10 | `Mirror` | StereoMirror | Dual-display mirror rig |
+| 11 | `3DVisionGlasses` | NVIDIA 3D Vision shutter via NV3D-Lib | 3D Vision IR emitter + shutter glasses + 120 Hz 3D-Vision-Ready panel; requires legacy R417-or-earlier NVIDIA driver *or* Oscar's [Vision Restoration](https://github.com/oscardelatorre/VisionRestoration) patch on modern drivers. Auto-falls-back to Half SBS when the hardware/driver chain isn't complete. |
+| 12 | `Katanga` | Shared wide-SBS DX11 texture for [bo3b's Katanga](https://github.com/bo3b/Katanga) external viewer | Launch Katanga separately *before* the game; it picks up the shared handle automatically. Works across all 6 wrappers (DX7/8/9 go via the DX11 bridge, OpenGL uses GL/DX interop). |
+
+**Default** is `SRWeave` on shipped Config.xml because the SR runtime is the only free-software cross-vendor path to a modern 3D display today. For a Half-SBS TV or a projector, flip to `HalfSBS`, `HalfTAB`, or `Checker` as appropriate. For NVIDIA 3D Vision hardware, pick `3DVisionGlasses`. For debugging or sharing to a remote 3D viewer, pick `Katanga`.
+
+`OutputMethodDll` (sibling knob) is the legacy iZ3D plugin filename selector; leave it blank to let the modern pipeline backfill from `OutputMode`. Set it only to pin a specific legacy DX7–9 output DLL (`SideBySideOutput.dll`, `CMOShutterOutput.dll`, Zalman / VR920 / Z800 / Lenovo hardware drivers, etc.).
 
 ---
 
@@ -555,12 +618,15 @@ In-game hotkeys for adjusting stereo on the fly. All bindings are remappable in 
 | `Shift+F1` | Toggle on-screen hotkey hints |
 | `Ctrl+F1` | Toggle status strip + FPS counter |
 | `Ctrl+Numpad /` | Toggle laser sight (crosshair anchored at screen depth) |
-| `Numpad 0` | **ShaderHunter**: enter / exit hunt mode (DX9 + DX11) — see [Profile Building & Shader Fixes](#profile-building--shader-fixes) |
-| `Numpad 1` / `Numpad 2` | Hunt-mode only: cycle to previous / next drawn shader |
-| `Numpad 3` | Hunt-mode only: capture the currently hidden shader to `wiz3D_Shaders\<Game>\Hunter\` |
+| `Ctrl+Numpad 0` | **ShaderHunter**: enter / exit hunt mode (DX9 + DX11) — see [Profile Building & Shader Fixes](#profile-building--shader-fixes) |
+| `Numpad 1` / `Numpad 2` | Hunt-mode only: cycle previous / next (flashes the current selection on/off at 2 Hz) |
+| `Numpad 3` | Hunt-mode only: capture the currently selected shader to `wiz3D_Shaders\<Game>\Hunter\` |
+| `Numpad 4` | Hunt-mode only (DX11): force-mono the selected CRC and persist to `UserProfile.xml`; press again on the same CRC to un-mono |
+| `Numpad 5` | Hunt-mode only (DX11): toggle hunt granularity between CRC-level (default) and Draw-level — cycle individual draws of the selected CRC |
+| `Alt+Numpad +/-` | Convergence (quick comfort offset) |
+| `Ctrl+Alt+Numpad +/-` | Convergence fine (5x smaller step) |
 | `Ctrl+F5` | Reload `BaseProfile.xml` live (apply profile edits without restarting the game) |
-| `PrintScreen` | Save a stereo screenshot to `My Pictures\wiz3D Screenshots\<Game>\` (default format `.png`; pick PNG/PNS/JPEG/JPS/BMP/DDS via `<ScreenshotType>` in `wiz3D_Config.xml`) |
-| `Ctrl+PrintScreen` | Save a stereo screenshot without applying the display's gamma ramp |
+| `Ctrl+F12` | Save a stereo screenshot to `My Pictures\wiz3D Screenshots\<Game>\` (default format `.png`; pick PNG/PNS/JPEG/JPS/BMP/DDS via `<ScreenshotType>` in `wiz3D_Config.xml`). Moved off PrtScn in 0.4.3 (issue #49) so Steam / Windows Shift+S / MSI Afterburner don't fight us for the key |
 
 ---
 

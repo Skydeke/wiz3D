@@ -39,8 +39,12 @@ __declspec(dllexport) DWORD WINAPI StartDDAServer()
 	return gInfo.DisableD3D10Driver;
 }
 
+// Forward-declared below; defined above DllMain.
+void EnsureWrapperInitialized10();
+
 __declspec(dllexport) DWORD WINAPI InitializeExchangeServer()
 {
+	EnsureWrapperInitialized10();
 	switch(gInfo.RouterType)
 	{
 	case 0:
@@ -78,6 +82,8 @@ static void RegisterShaderHunterHandlers()
 	gInfo.HuntPrevHandler    = &wiz3d::ShaderHunter::OnCyclePrev;
 	gInfo.HuntNextHandler    = &wiz3d::ShaderHunter::OnCycleNext;
 	gInfo.HuntCaptureHandler = &wiz3d::ShaderHunter::OnCapture;
+	gInfo.HuntMonoCurrentHandler = &wiz3d::ShaderHunter::OnMonoCurrent;
+	gInfo.HuntToggleGranularityHandler = &wiz3d::ShaderHunter::OnToggleGranularity;
 }
 
 // 0.4.1 runtime profile reload. Ctrl+F5 sets a between-frames flag; the
@@ -91,7 +97,7 @@ static std::atomic<bool> g_profileReloadPending{ false };
 static void RequestProfileReload()
 {
 	g_profileReloadPending.store(true, std::memory_order_release);
-	DDILog("[reload] Ctrl+F5 pressed — BaseProfile.xml reload queued for next Present boundary\n");
+	DDILog("[reload] Ctrl+F5 pressed — BaseProfile.xml + UserProfile.xml reload queued for next Present boundary\n");
 }
 
 namespace wiz3d {
@@ -107,7 +113,7 @@ void MaybeReloadProfileBetweenFrames()
 {
 	if (!g_profileReloadPending.exchange(false, std::memory_order_acq_rel))
 		return;
-	DDILog("[reload] re-parsing BaseProfile.xml ...\n");
+	DDILog("[reload] re-parsing BaseProfile.xml + UserProfile.xml ...\n");
 	// FreeProfiles clears the TiXmlDocument objects; the CRC maps on
 	// g_ProfileData get repopulated by ReadCurrentProfile. Old entries
 	// linger until the matching new entry overwrites them, but <SkipStereo/>
@@ -117,6 +123,18 @@ void MaybeReloadProfileBetweenFrames()
 	g_ProfileData.PSCRCData.clear();
 	g_ProfileData.GSCRCData.clear();
 	FreeProfiles();
+	// 0.4.3 fix: FreeProfiles nulls g_docConfig + g_docSystemProfiles +
+	// g_docUserProfiles (and their cached nodes). Without the RouterType
+	// reloads below, ReadCurrentProfile's downstream ReadConfig()
+	// early-returns on g_docConfig==NULL and ReadProfilePart2Data(NULL)
+	// no-ops, so Ctrl+F5 wiped the CRC maps but never re-read BaseProfile
+	// or UserProfile from disk. ReadInputData never ran -> the
+	// PresetAtLoad snapshot stayed at game-launch values -> ResetToLoadedValues
+	// reverted the user's in-memory tuning -> the WriteInputData on game
+	// exit then persisted those reverted values back to UserProfile.xml,
+	// overwriting the user's saved separation / convergence / etc.
+	ReadConfigRouterType();
+	ReadProfilesRouterType();
 	ReadCurrentProfile(gData.VendorId);
 	DDILog("[reload] reload done, VS=%u PS=%u GS=%u entries\n",
 	       (unsigned)g_ProfileData.VSCRCData.size(),
@@ -130,17 +148,18 @@ void InitDirectories( )
 {
 	RegisterShaderHunterHandlers();
 	gInfo.ProfileReloadHandler = &RequestProfileReload;
-#ifdef ZLOG_ALLOW_TRACING
-	InitializeLogging();
 
-	// 0.4.2 layout: <DriverDir>\wiz3D_Shaders\<Game>\Dump\ for mass dumps
-	// (DumpVS/DumpPS/DumpMeshes). Hunter/ sibling folder is reserved for
-	// user-captured single-shader reports from the ShaderHunter OSD mode.
-	// Shared across every stereo-injector wrapper (DX7/8/9/10-11) so an
-	// author authoring across APIs sees a single Shaders folder next to
-	// the DLLs rather than per-API scattered trees. (The historical
-	// %ALLUSERSPROFILE%\DX9ShaderDataCache\<Profile>.vsc/.psc runtime
-	// binary cache from iZ3D is unrelated and stays where it is.)
+	// 0.5.0 layout: <DriverDir>\wiz3D_Shaders\<Game>\Dump\ for mass dumps
+	// (DumpVS/DumpPS/DumpMeshes). Hunter/ sibling folder is written to
+	// directly by ShaderHunter from the same base path. Must be set
+	// unconditionally — the previous ZLOG_ALLOW_TRACING gate meant release
+	// builds left gData.DumpDirectory empty, so ShaderWrapper::DumpShaderText
+	// wrote to the DriverDir root (silently failing on CreateFile) and
+	// DumpVS/DumpPS/WIZ3D_FORCE_DUMP all did nothing. CreateDirectory is a
+	// no-op when the folder exists; ClearDirectory on an empty folder is
+	// also a no-op. Shared across every stereo-injector wrapper
+	// (DX7/8/9/10-11) so an author authoring across APIs sees a single
+	// Shaders folder next to the DLLs.
 	_tcscpy(gData.DumpDirectory, gInfo.DriverDirectory);
 	PathAppend(gData.DumpDirectory, _T("wiz3D_Shaders"));
 	CreateDirectory(gData.DumpDirectory, 0);
@@ -155,6 +174,9 @@ void InitDirectories( )
 	PathAppend(gData.DumpDirectory, _T("Dump"));
 	CreateDirectory(gData.DumpDirectory, 0);
 	ClearDirectory(gData.DumpDirectory);
+
+#ifdef ZLOG_ALLOW_TRACING
+	InitializeLogging();
 
 	wchar_t	CommandFlow[MAX_PATH];
 #ifndef DISABLE_D3DDEVICE_WRAPPER
@@ -194,6 +216,26 @@ void DetectShutterMode()
 	}
 }
 
+// 0.4.5 issues #39/#40: heavy init deferred out of DllMain. madCHook's
+// Initialize walks the process's modules and calls LoadLibrary on helper
+// DLLs; DevIL's ilInit registers image-format plugins (also LoadLibrary-ish);
+// DetectShutterMode probes the iZ3D kernel service and in some paths
+// LoadLibrary("ddraw.dll"). Running any of those from DLL_PROCESS_ATTACH
+// recurses into the loader lock and deadlocks or crashes against games that
+// hook GetProcAddress / LoadLibrary themselves (Okami HD via MT Framework,
+// Persona 5 Royal via its anti-tamper launcher). Pattern matches the DX9
+// wrapper (S3DWrapperD3D9.cpp:126 EnsureWrapperInitialized).
+static volatile LONG g_bWrapperInitialized10 = 0;
+
+void EnsureWrapperInitialized10()
+{
+	if (InterlockedCompareExchange(&g_bWrapperInitialized10, 1, 0) != 0)
+		return;
+	DetectShutterMode();
+	InitializeMadCHook();
+	ilInit();
+}
+
 BOOL WINAPI DllMain( HMODULE hModule,
 					DWORD  ul_reason_for_call,
 					LPVOID lpReserved
@@ -214,17 +256,15 @@ BOOL WINAPI DllMain( HMODULE hModule,
 		//_CrtSetBreakAlloc(304370);
 		gData.hModule = hModule;
 		InitDirectories();
-		DetectShutterMode();
-		InitializeMadCHook();
-		// Initialize DevIL.
-		ilInit();
+		// DetectShutterMode / InitializeMadCHook / ilInit: see EnsureWrapperInitialized10 above.
 		break;
 	}
 	case DLL_THREAD_ATTACH:
 	case DLL_THREAD_DETACH:
 		break;
 	case DLL_PROCESS_DETACH:
-		FinalizeMadCHook();
+		if (g_bWrapperInitialized10)
+			FinalizeMadCHook();
 		_RPT0(0, "S3DWrapperD3D10 memory leaks:\n");
 		break;
 	}

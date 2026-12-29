@@ -55,19 +55,23 @@ bool KatangaProducer::IsKatangaRunning()
 bool KatangaProducer::TryInit()
 {
     if (m_SetupMutex && m_MappedView) return true;        // already initialised
-    if (m_InitAttempted && !m_SetupMutex) return false;   // failed previously, don't retry hot path
+
+    // 0.5.1: cheap probe-every-call so launching Katanga AFTER the game
+    // recovers without a game restart. Previously we set m_InitAttempted
+    // before probing the mutex, which locked us into a permanent failure
+    // state when Katanga wasn't up yet. OpenMutexW is a syscall but
+    // trivial (nanoseconds); only the full init past this point touches
+    // the shared file / view mapping and that only ever happens once.
+    m_SetupMutex = OpenMutexW(SYNCHRONIZE, FALSE, kKatangaMutexName);
+    if (!m_SetupMutex) return false;   // Katanga not running, try again next frame
 
     m_InitAttempted = true;
-
-    // Katanga-first startup: if the mutex isn't there, Katanga isn't
-    // running. The caller falls back without us touching anything else.
-    m_SetupMutex = OpenMutexW(SYNCHRONIZE, FALSE, kKatangaMutexName);
-    if (!m_SetupMutex) return false;
 
     m_MappedFile = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kKatangaMappedFileName);
     if (!m_MappedFile)
     {
         CloseHandle(m_SetupMutex); m_SetupMutex = nullptr;
+        m_InitAttempted = false;
         return false;
     }
 
@@ -76,6 +80,7 @@ bool KatangaProducer::TryInit()
     {
         CloseHandle(m_MappedFile); m_MappedFile = nullptr;
         CloseHandle(m_SetupMutex); m_SetupMutex = nullptr;
+        m_InitAttempted = false;
         return false;
     }
 
@@ -154,10 +159,23 @@ bool KatangaProducer::PublishFrame(ID3D11DeviceContext* ctx, ID3D11Texture2D* wi
     ScopedKatangaMutex guard(m_SetupMutex);
     if (!guard.Acquired()) return false;
 
-    // Full-resource copy of the wrapper's wide-SBS composite into the
-    // shared texture Katanga reads from. Format + dims must match -- the
-    // wrapper is responsible for creating its composite at GetSbs{W,H,Format}.
-    ctx->CopyResource(m_SharedTex, wideSbsSrc);
+    // bo3b's Katanga protocol is cross-eyed: right-eye in the left half of
+    // the shared texture, left-eye in the right half. See bo3b/Katanga's
+    // InProc_DX11.cpp lines 294-300 (direct-mode) and the top-of-file
+    // comment "we need to swap eyes for Unity". Our DX10/DX11/OGL wrappers
+    // compose the intermediate as left-on-left; the half-swap is applied
+    // here so every consumer sees the bo3b layout.
+    //
+    // The wrapper's SwapEyes hotkey toggles the composition upstream, so a
+    // user who wants parallel SBS (for VRScreenCap et al.) sets SwapEyes=1
+    // and the net effect after this swap is left-on-left on the shared tex.
+    const UINT halfW = m_SbsWidth / 2;
+    D3D11_BOX srcLeftHalf  = { 0,     0, 0, halfW,       m_SbsHeight, 1 };
+    D3D11_BOX srcRightHalf = { halfW, 0, 0, m_SbsWidth,  m_SbsHeight, 1 };
+    // left half of src -> right half of dst
+    ctx->CopySubresourceRegion(m_SharedTex, 0, halfW, 0, 0, wideSbsSrc, 0, &srcLeftHalf);
+    // right half of src -> left half of dst
+    ctx->CopySubresourceRegion(m_SharedTex, 0, 0,     0, 0, wideSbsSrc, 0, &srcRightHalf);
     return true;
 }
 

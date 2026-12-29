@@ -13,9 +13,9 @@
 # This script does NOT handle:
 # - The DX12 HD3D variant (D3d12VendorProxy) — no longer deployed; AmdQbProxy
 #   covers DX12 games via the dxgi.dll path.
-# - wiz3D-proxy-d3d12 / wiz3D-proxy-vulkan-1 (d3d12.dll, vulkan-1.dll) — M0a
-#   passthrough plumbing only (see S3DWrapper12/PLAN.md). No stereo wrapper
-#   DLL ships behind them yet, so they're dev-only and not deployed.
+# - wiz3D-proxy-d3d12 (d3d12.dll) — M0a passthrough plumbing only (see
+#   S3DWrapper12/PLAN.md). No stereo wrapper DLL ships behind it yet, so
+#   it's dev-only and not deployed.
 #
 # Usage:
 #   .\bin\deploy_to_releases.ps1                # both Win32 + x64
@@ -210,6 +210,81 @@ foreach ($archName in $archs) {
                -Files @('d3d9.dll', 'd3d10.dll', 'd3d11.dll', 'dxgi.dll')              `
                -Tag   "DX10-11/$archAlias proxies"
 
+    # --- Vulkan (64-bit only) ---
+    # S3DWrapperVK.dll is an explicit Vulkan layer; VK_LAYER_wiz3D_stereo.json
+    # is its manifest. The vulkan-1.dll proxy next to the game's exe points the
+    # loader at this folder. Hosts that reject or bypass a local vulkan-1.dll
+    # (RPCS3, KytyPS5) use the same folder without the proxy, through
+    # VK_ADD_LAYER_PATH + VK_LOADER_LAYERS_ENABLE (see wiki/API-Vulkan.md).
+    # No OutputMethods folder: side-by-side, compute composite and SR weave
+    # are built in. Zondision output rides along as three DLLs (ZimoAdapter
+    # + Zondision's own 3DS_SDK + jsoncpp) when the SDK was on the build PC.
+    if ($archAlias -eq '64-bit') {
+        $dst = Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\Vulkan\64-bit'
+        Copy-Files -SrcDir $binDir   -DstDir $dst                                          `
+                   -Files (@('S3DWrapperVK.dll', 'VK_LAYER_wiz3D_stereo.json') + $commonDeps) `
+                   -Tag   'Vulkan/64-bit layer+deps'
+        Copy-Files -SrcDir $proxyBinDir -DstDir $dst                                       `
+                   -Files @('vulkan-1.dll')                                                `
+                   -Tag   'Vulkan/64-bit proxy'
+    }
+
+    # --- Zondision runtime spread: ZimoAdapter.dll + 3DS_SDK.dll + jsoncpp.dll
+    # into every Stereo-Injector leaf whose wrapper produces SBS. Each wrapper calls
+    # wiz3d::ZondisionTick() at present, which lazy-loads ZimoAdapter.dll from the
+    # wrapper's own folder. Absent when the SDK isn't on this build PC -- Zondision
+    # output just won't initialise at runtime, every other output mode is unaffected.
+    # DX7 and DX8 inherit via the DX9 translation shim; they get the DLLs so the
+    # LoadLibrary call lands even when the process is pure DX8 / DX7.
+    # OGL-QBS is skipped: quad-buffer-stereo passthrough, no SBS.
+    if ($archAlias -eq '32-bit') {
+        $zimoBin = Join-Path $repoRoot 'ZimoAdapter\bin\Release\Win32'
+        $zimoSdk = Join-Path $repoRoot 'lib\Zondision\3DS_CSDK_V5.0.4.5\libs\release\x86'
+        if ((Test-Path (Join-Path $zimoBin 'ZimoAdapter.dll')) -and (Test-Path (Join-Path $zimoSdk '3DS_SDK.dll'))) {
+            $zondisionLeaves = @(
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX7'),
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX8'),
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX9\32-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX10-11\32-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\OpenGL-Quad-Buffer-Stereo\32-bit'),
+                # HD3D (AmdQbProxy) + NvDirectMode backends: Zondision via
+                # Shared/ZondisionCore (0.4.4+); same Half-SBS-on-screen +
+                # SDK tick pattern as the Stereo-Injector wrappers.
+                (Join-Path $repoRoot 'releases\wiz3D\HD3D\32-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX9\32-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX10\32-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX11\32-bit')
+            )
+            foreach ($leaf in $zondisionLeaves) {
+                if (-not (Test-Path $leaf)) { continue }
+                Copy-Files -SrcDir $zimoBin -DstDir $leaf -Files @('ZimoAdapter.dll') -Tag "$(Split-Path $leaf -Leaf): ZimoAdapter"
+                Copy-Files -SrcDir $zimoSdk -DstDir $leaf -Files @('3DS_SDK.dll', 'jsoncpp.dll') -Tag "$(Split-Path $leaf -Leaf): Zondision SDK"
+            }
+        }
+    }
+    if ($archAlias -eq '64-bit') {
+        $zimoBin = Join-Path $repoRoot 'ZimoAdapter\bin\Release\x64'
+        $zimoSdk = Join-Path $repoRoot 'lib\Zondision\3DS_CSDK_V5.0.4.5\libs\release\x64'
+        if ((Test-Path (Join-Path $zimoBin 'ZimoAdapter.dll')) -and (Test-Path (Join-Path $zimoSdk '3DS_SDK.dll'))) {
+            $zondisionLeaves = @(
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\Vulkan\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX9\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\Stereo-Injector\DX10-11\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\OpenGL-Quad-Buffer-Stereo\64-bit'),
+                # HD3D (AmdQbProxy) + NvDirectMode backends: see 32-bit comment above.
+                (Join-Path $repoRoot 'releases\wiz3D\HD3D\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX9\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX10\64-bit'),
+                (Join-Path $repoRoot 'releases\wiz3D\3D-Vision-Direct\DX11\64-bit')
+            )
+            foreach ($leaf in $zondisionLeaves) {
+                if (-not (Test-Path $leaf)) { continue }
+                Copy-Files -SrcDir $zimoBin -DstDir $leaf -Files @('ZimoAdapter.dll') -Tag "$(Split-Path $leaf -Leaf): ZimoAdapter"
+                Copy-Files -SrcDir $zimoSdk -DstDir $leaf -Files @('3DS_SDK.dll', 'jsoncpp.dll') -Tag "$(Split-Path $leaf -Leaf): Zondision SDK"
+            }
+        }
+    }
+
     # --- opengl quad-buffer stereo (both archs) ---
     # Folder name spells out the capability: this wrapper captures native
     # OpenGL quad-buffer stereo (PFD_STEREO / GL_BACK_LEFT/RIGHT) from games
@@ -355,6 +430,9 @@ $profileTargets = @(
 # if ($archs -contains 'x64') {
 #     $profileTargets += "$relRoot\Stereo-Injector\DX12\64-bit"
 # }
+# The Vulkan leaf exists only once the x64 build was deployed above.
+$vulkanLeaf = "$relRoot\Stereo-Injector\Vulkan\64-bit"
+if (Test-Path $vulkanLeaf) { $profileTargets += $vulkanLeaf }
 Spread-File -SrcPath $baseProfileSrc -DstDirs $profileTargets -Tag 'BaseProfile.xml'
 
 # --- wiz3D_Config.xml into every Stereo-Injector leaf ---
@@ -372,32 +450,20 @@ $wiz3dConfigTargets = @(
     "$relRoot\Stereo-Injector\DX10-11\32-bit",
     "$relRoot\Stereo-Injector\DX10-11\64-bit"
 )
+if (Test-Path $vulkanLeaf) { $wiz3dConfigTargets += $vulkanLeaf }
 foreach ($t in $wiz3dConfigTargets) {
     $dst = Join-Path $t 'wiz3D_Config.xml'
     if (Test-Path $t) {
         Copy-Item -Path $wiz3dConfigSrc -Destination $dst -Force
     }
 }
-# Trim DX10-11-only OutputMode listings from the DX7/8/9 Config.xml copies.
-# Modes 2 (FullSBS), 3 (HalfTAB), 4 (FullTAB), 7 (ColumnIL) and 8 (Checker)
-# have no DX7-9 plugin DLL, so listing them in a DX9 config comment misleads
-# a user into picking a mode their wrapper can't deliver. The template keeps
-# the full list; this strip is a DX7-9-only post-process.
-foreach ($t in "$relRoot\Stereo-Injector\DX7",
-               "$relRoot\Stereo-Injector\DX8",
-               "$relRoot\Stereo-Injector\DX9\32-bit",
-               "$relRoot\Stereo-Injector\DX9\64-bit") {
-    $dst = Join-Path $t 'wiz3D_Config.xml'
-    if (Test-Path $dst) {
-        $xml = [IO.File]::ReadAllText($dst)
-        $xml = $xml -replace '(?m)^\s*<!--\s*2 == "FullSBS".*-->\s*\r?\n', ''
-        $xml = $xml -replace '(?m)^\s*<!--\s*3 == "HalfTAB".*-->\s*\r?\n', ''
-        $xml = $xml -replace '(?m)^\s*<!--\s*4 == "FullTAB".*-->\s*\r?\n', ''
-        $xml = $xml -replace '(?m)^\s*<!--\s*7 == "ColumnIL".*-->\s*\r?\n', ''
-        $xml = $xml -replace '(?m)^\s*<!--\s*8 == "Checker".*-->\s*\r?\n', ''
-        [IO.File]::WriteAllText($dst, $xml)
-    }
-}
+# Previous versions trimmed modes 2 (FullSBS), 3 (HalfTAB), 4 (FullTAB),
+# 7 (ColumnIL) and 8 (Checker) from the DX7/8/9 Config.xml copies under the
+# assumption that only DX10-11 could deliver them. 0.4.3's unified output
+# pipeline + `SideBySideOutput.dll` / `InterlacedOutput.dll` / `DLP3DOutput.dll`
+# shipping under every Stereo-Injector/DX*/OutputMethods folder means every
+# mode in the shared OutputModeNames.h table works on every wrapper (DX7-11,
+# OGL, HD3D, 3DV-Direct). Keep the full enum visible in all configs.
 
 # DisableFullscreenModeEmulation=1 across every modern Stereo-Injector path.
 # iZ3D set this to 0 originally because its shutter output needed games

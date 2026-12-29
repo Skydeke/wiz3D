@@ -353,15 +353,22 @@ Texture3D10Proxy* TryUnwrapTexture3D_10(ID3D10Resource* p)
 
 } // namespace wiz3d
 
+// 0.4.5 issues #39/#40: run the deferred DllMain init on the first time the
+// wrapper is exercised from outside. Safe to call repeatedly; the inner guard
+// is one InterlockedCompareExchange.
+extern void EnsureWrapperInitialized10();
+
 extern "C" __declspec(dllexport) void
 wiz3D_WrapD3D11DeviceAndContext(void** ppDeviceInOut, void** ppContextInOut)
 {
+    EnsureWrapperInitialized10();
     wiz3d::WrapD3D11DeviceAndContext(ppDeviceInOut, ppContextInOut);
 }
 
 extern "C" __declspec(dllexport) void
 wiz3D_WrapD3D10Device(void** ppDeviceInOut)
 {
+    EnsureWrapperInitialized10();
     // DX10 Option B Stage 1: pure-passthrough wrap. The wrapped device
     // returns itself for ID3D10Device QI and the private
     // IID_wiz3D_Device10Proxy for cross-DLL identity probes. Skipped when a
@@ -386,6 +393,7 @@ wiz3D_WrapD3D10Device(void** ppDeviceInOut)
 extern "C" __declspec(dllexport) void
 wiz3D_WrapD3D10SwapChain(void** ppSwapChainInOut, void* pWrappedDevice)
 {
+    EnsureWrapperInitialized10();
     if (!ppSwapChainInOut || !*ppSwapChainInOut) return;
     if (!pWrappedDevice) return;
     if (!gInfo.UseCOMWrapSwapChain || UsesLegacyOutputPlugin())
@@ -414,6 +422,7 @@ wiz3D_WrapD3D10SwapChain(void** ppSwapChainInOut, void* pWrappedDevice)
 extern "C" __declspec(dllexport) void
 wiz3D_WrapSwapChain(void** ppSwapChainInOut, void* pWrappedDevice)
 {
+    EnsureWrapperInitialized10();
     if (!ppSwapChainInOut || !*ppSwapChainInOut) return;
     if (!pWrappedDevice) return;
 
@@ -458,5 +467,17 @@ void wiz3D_EmulateFullscreen(IDXGISwapChain* pSwapChain)
     if (!pSwapChain || FAILED(pSwapChain->QueryInterface(IID_wiz3D_SwapChain11Proxy, reinterpret_cast<void**>(&ours))) || !ours)
         return;
     static_cast<wiz3d::SwapChain11Proxy*>(static_cast<IDXGISwapChain*>(ours))->EmulateFullscreen();
+    ours->Release();
+}
+
+// DX10 parity companion. Same discovery pattern via QI; the DX10 and DX11
+// IIDs are distinct (IID_wiz3D_SwapChain10Proxy vs ..._SwapChain11Proxy)
+// so Factory wrap sites call the matching helper per wrapper path.
+void wiz3D_EmulateFullscreen10(IDXGISwapChain* pSwapChain)
+{
+    IUnknown* ours = nullptr;
+    if (!pSwapChain || FAILED(pSwapChain->QueryInterface(IID_wiz3D_SwapChain10Proxy, reinterpret_cast<void**>(&ours))) || !ours)
+        return;
+    static_cast<wiz3d::SwapChain10Proxy*>(static_cast<IDXGISwapChain*>(ours))->EmulateFullscreen();
     ours->Release();
 }

@@ -385,6 +385,8 @@ STDMETHODIMP CreateSwapChain( IDXGIFactory* This, IUnknown *pDevice, DXGI_SWAP_C
 				wiz3D_WrapD3D10SwapChain(&scOut, probe10);
 				*ppSwapChain = static_cast<IDXGISwapChain*>(scOut);
 				WrapperLog("  Option B: wrapped *ppSwapChain=%p (DX10)\n", *ppSwapChain);
+				if (emulatedFullscreen)
+					wiz3D_EmulateFullscreen10(*ppSwapChain);
 			}
 			asD3D10->Release();
 		}
@@ -433,8 +435,11 @@ static void HookFactorySwapChainSlot(void* pFactory)
 	HookFactory2SwapChainSlots(pFactory);
 }
 
+extern void EnsureWrapperInitialized10();
+
 STDMETHODIMP Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory, HMODULE hCallingModule)
 {
+	EnsureWrapperInitialized10();
 	if (IsInternalCall() || gInfo.UseMonoDeviceWrapper)
 		return CreateDXGIFactory(riid, ppFactory);
 
@@ -459,6 +464,7 @@ typedef HRESULT (STDMETHODCALLTYPE *PFNCREATEDXGIFACTORY)(REFIID riid, void **pp
 
 STDMETHODIMP Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory, HMODULE hCallingModule)
 {
+	EnsureWrapperInitialized10();
 	HMODULE hDXGI = GetModuleHandle(_T("dxgi.dll"));
 	PFNCREATEDXGIFACTORY p = (PFNCREATEDXGIFACTORY)GetProcAddress(hDXGI, "CreateDXGIFactory1");
 
@@ -607,7 +613,13 @@ STDMETHODIMP CreateSwapChainForHwnd(IDXGIFactory2* This, IUnknown* pDevice, HWND
         IDXGISwapChain* sc = static_cast<IDXGISwapChain*>(*ppSwapChain);
         TryWrapSwapChainOptionB("F2.Hwnd", pDevice, &sc);
         if (forceWindowed)
+        {
+            // Both wrappers get a tag attempt; each helper's own QI gates
+            // whether it fires (SwapChain11Proxy vs SwapChain10Proxy IID),
+            // so at most one actually tags the chain. No-op otherwise.
             wiz3D_EmulateFullscreen(sc);
+            wiz3D_EmulateFullscreen10(sc);
+        }
         *ppSwapChain = static_cast<IDXGISwapChain1*>(sc);
     }
     return hr;
@@ -679,6 +691,7 @@ typedef HRESULT (STDMETHODCALLTYPE *PFNCREATEDXGIFACTORY2)(UINT Flags, REFIID ri
 
 STDMETHODIMP Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory, HMODULE hCallingModule)
 {
+    EnsureWrapperInitialized10();
     HMODULE hDXGI = GetModuleHandle(_T("dxgi.dll"));
     PFNCREATEDXGIFACTORY2 pReal =
         (PFNCREATEDXGIFACTORY2)GetProcAddress(hDXGI, "CreateDXGIFactory2");
